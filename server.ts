@@ -1,0 +1,1255 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
+import express from 'express';
+import { WebSocketServer, WebSocket } from 'ws';
+import { createServer as createViteServer } from 'vite';
+import { SPY_LOCATIONS } from './src/data/spyLocations';
+import {
+  assignSpyRoles,
+  generateRoomCode,
+  resolveSpyGuess,
+  resolveVoteOutcome,
+  tallyVotes,
+} from './src/games/spyLogic';
+import { checkWinnerXO, type BoardXO } from './src/games/tictactoe';
+import {
+  claimFirstAdminPassword,
+  getAdminAuthStatus,
+  issueAdminToken,
+  loadSiteConfig,
+  resetSiteConfig,
+  revokeAdminToken,
+  saveSiteConfig,
+  verifyAdminPassword,
+  verifyAdminToken,
+} from './server/adminStore';
+
+const PORT = Number(process.env.PORT || 3000);
+const isProd = process.env.NODE_ENV === 'production';
+
+// ---------------------------------------------------------------------------
+// Types for authoritative server state
+// ---------------------------------------------------------------------------
+interface SpyPlayerServer {
+  id: string;
+  name: string;
+  avatarColor: string;
+  ws: WebSocket;
+  isHost: boolean;
+  isSpy: boolean;
+  role: string;
+  voiceJoined: boolean;
+  isMuted: boolean;
+  isSpeaking: boolean;
+  voteTarget: string | null;
+}
+
+interface SpyChatMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  senderColor: string;
+  text: string;
+  timestamp: number;
+  kind: 'chat' | 'system';
+}
+
+interface SpyRoomServer {
+  code: string;
+  title: string;
+  hostId: string;
+  phase: 'lobby' | 'playing' | 'voting' | 'ended';
+  spyCount: number;
+  durationSec: number;
+  pack: 'all' | 'public' | 'travel' | 'iran' | 'work';
+  locationId: string | null;
+  locationName: string | null;
+  startedAt: number | null;
+  endsAt: number | null;
+  players: Map<string, SpyPlayerServer>;
+  messages: SpyChatMessage[];
+  roundNumber: number;
+  result: {
+    winner: 'spy' | 'citizens';
+    reason: 'spy_caught' | 'wrong_accusal' | 'no_consensus' | 'spy_guessed' | 'spy_failed_guess' | 'time_up';
+    spyNames: string[];
+    spyIds: string[];
+    locationName: string;
+    guessedLocationName?: string;
+    accusedName?: string;
+  } | null;
+  timer?: NodeJS.Timeout;
+  createdAt: number;
+}
+
+interface XoRoomServer {
+  code: string;
+  board: BoardXO;
+  turn: 'X' | 'O';
+  players: Array<{ id: string; name: string; mark: 'X' | 'O'; ws: WebSocket }>;
+  scores: { X: number; O: number; draw: number };
+  winner: 'X' | 'O' | 'draw' | null;
+  winLine: number[] | null;
+}
+
+interface ClientMeta {
+  clientId: string;
+  name: string;
+  avatarColor: string;
+  spyRoomCode: string | null;
+  xoRoomCode: string | null;
+}
+
+const AVATAR_COLORS = [
+  '#2563eb', '#0d9488', '#d97706', '#e11d48', '#4f46e5', '#059669', '#ea580c', '#0284c7',
+];
+
+const spyRooms = new Map<string, SpyRoomServer>();
+const xoRooms = new Map<string, XoRoomServer>();
+const clientMap = new Map<WebSocket, ClientMeta>();
+
+function safeSend(ws: WebSocket, payload: unknown): void {
+  if (ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch {
+      // ignore closed socket race
+    }
+  }
+}
+
+function getPackLocations(pack: SpyRoomServer['pack']) {
+  if (pack === 'all') return SPY_LOCATIONS;
+  return SPY_LOCATIONS.filter((l) => l.pack === pack);
+}
+
+function buildSpyPublicRooms() {
+  const list: Array<{
+    code: string;
+    title: string;
+    playerCount: number;
+    phase: SpyRoomServer['phase'];
+    pack: SpyRoomServer['pack'];
+    spyCount: number;
+    voiceCount: number;
+  }> = [];
+  for (const room of spyRooms.values()) {
+    let voiceCount = 0;
+    for (const p of room.players.values()) if (p.voiceJoined) voiceCount++;
+    list.push({
+      code: room.code,
+      title: room.title,
+      playerCount: room.players.size,
+      phase: room.phase,
+      pack: room.pack,
+      spyCount: room.spyCount,
+      voiceCount,
+    });
+  }
+  return list.sort((a, b) => b.playerCount - a.playerCount);
+}
+
+function broadcastSpyRoomList() {
+  const rooms = buildSpyPublicRooms();
+  for (const ws of clientMap.keys()) {
+    safeSend(ws, { type: 'spy:rooms', rooms });
+  }
+}
+
+function sanitizeRoomForPlayer(room: SpyRoomServer, viewerId: string) {
+  const viewer = room.players.get(viewerId);
+  const revealAll = room.phase === 'ended';
+  const showRoleSecret = room.phase === 'playing' || room.phase === 'voting' || room.phase === 'ended';
+
+  const players = Array.from(room.players.values()).map((p) => ({
+    id: p.id,
+    name: p.name,
+    avatarColor: p.avatarColor,
+    isHost: p.isHost,
+    voiceJoined: p.voiceJoined,
+    isMuted: p.isMuted,
+    isSpeaking: p.isSpeaking,
+    hasVoted: p.voteTarget !== null,
+    isSpy: revealAll ? p.isSpy : undefined,
+    role: revealAll ? p.role : undefined,
+  }));
+
+  const voteCounts: Record<string, number> = {};
+  if (room.phase === 'voting' || room.phase === 'ended') {
+    for (const p of room.players.values()) {
+      if (p.voteTarget && p.voteTarget !== 'skip') {
+        voteCounts[p.voteTarget] = (voteCounts[p.voteTarget] || 0) + 1;
+      }
+    }
+  }
+
+  return {
+    code: room.code,
+    title: room.title,
+    hostId: room.hostId,
+    phase: room.phase,
+    spyCount: room.spyCount,
+    durationSec: room.durationSec,
+    pack: room.pack,
+    roundNumber: room.roundNumber,
+    startedAt: room.startedAt,
+    endsAt: room.endsAt,
+    players,
+    messages: room.messages.slice(-80),
+    voteCounts,
+    result: room.result,
+    self: viewer
+      ? {
+          id: viewer.id,
+          name: viewer.name,
+          isHost: viewer.isHost,
+          isSpy: showRoleSecret ? viewer.isSpy : false,
+          role: showRoleSecret ? viewer.role : null,
+          locationId: showRoleSecret && !viewer.isSpy ? room.locationId : revealAll ? room.locationId : null,
+          locationName: showRoleSecret && !viewer.isSpy ? room.locationName : revealAll ? room.locationName : null,
+          voteTarget: viewer.voteTarget,
+          voiceJoined: viewer.voiceJoined,
+          isMuted: viewer.isMuted,
+        }
+      : null,
+    packLocations: getPackLocations(room.pack).map((l) => ({ id: l.id, name: l.name, pack: l.pack })),
+  };
+}
+
+function broadcastSpyState(room: SpyRoomServer) {
+  for (const player of room.players.values()) {
+    safeSend(player.ws, {
+      type: 'spy:state',
+      room: sanitizeRoomForPlayer(room, player.id),
+    });
+  }
+}
+
+function appendSystemMessage(room: SpyRoomServer, text: string) {
+  room.messages.push({
+    id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    senderId: 'system',
+    senderName: 'سیستم',
+    senderColor: '#64748b',
+    text,
+    timestamp: Date.now(),
+    kind: 'system',
+  });
+}
+
+function clearRoomTimer(room: SpyRoomServer) {
+  if (room.timer) {
+    clearTimeout(room.timer);
+    room.timer = undefined;
+  }
+}
+
+function finishSpyRound(
+  room: SpyRoomServer,
+  winner: 'spy' | 'citizens',
+  reason: NonNullable<SpyRoomServer['result']>['reason'],
+  extra?: { guessedLocationName?: string; accusedName?: string }
+) {
+  clearRoomTimer(room);
+  room.phase = 'ended';
+  const spies = Array.from(room.players.values()).filter((p) => p.isSpy);
+  room.result = {
+    winner,
+    reason,
+    spyIds: spies.map((s) => s.id),
+    spyNames: spies.map((s) => s.name),
+    locationName: room.locationName || 'نامشخص',
+    guessedLocationName: extra?.guessedLocationName,
+    accusedName: extra?.accusedName,
+  };
+  const winLabel = winner === 'spy' ? 'جاسوس برنده شد' : 'شهروندان برنده شدند';
+  appendSystemMessage(room, `پایان دور ${room.roundNumber}: ${winLabel} (مکان: ${room.locationName}).`);
+  broadcastSpyState(room);
+  broadcastSpyRoomList();
+}
+
+function removePlayerFromSpyRoom(ws: WebSocket, meta: ClientMeta) {
+  const code = meta.spyRoomCode;
+  if (!code) return;
+  const room = spyRooms.get(code);
+  meta.spyRoomCode = null;
+  if (!room) return;
+
+  const leaving = room.players.get(meta.clientId);
+  if (!leaving) return;
+  const wasVoice = leaving.voiceJoined;
+  room.players.delete(meta.clientId);
+
+  if (room.players.size === 0) {
+    clearRoomTimer(room);
+    spyRooms.delete(code);
+    broadcastSpyRoomList();
+    return;
+  }
+
+  // Transfer host if needed
+  if (room.hostId === meta.clientId) {
+    const nextHost = room.players.values().next().value;
+    if (nextHost) {
+      nextHost.isHost = true;
+      room.hostId = nextHost.id;
+      appendSystemMessage(room, `${nextHost.name} میزبان جدید اتاق شد.`);
+    }
+  }
+
+  appendSystemMessage(room, `${leaving.name} اتاق را ترک کرد.`);
+
+  if (wasVoice) {
+    for (const p of room.players.values()) {
+      safeSend(p.ws, { type: 'voice:peer_left', peerId: leaving.id });
+    }
+  }
+
+  broadcastSpyState(room);
+  broadcastSpyRoomList();
+}
+
+function broadcastXoState(room: XoRoomServer) {
+  const summary = {
+    code: room.code,
+    board: room.board,
+    turn: room.turn,
+    scores: room.scores,
+    winner: room.winner,
+    winLine: room.winLine,
+    players: room.players.map((p) => ({ id: p.id, name: p.name, mark: p.mark })),
+  };
+  for (const p of room.players) {
+    safeSend(p.ws, { type: 'xo:state', room: summary, selfMark: p.mark });
+  }
+}
+
+function removePlayerFromXoRoom(meta: ClientMeta) {
+  const code = meta.xoRoomCode;
+  if (!code) return;
+  const room = xoRooms.get(code);
+  meta.xoRoomCode = null;
+  if (!room) return;
+  room.players = room.players.filter((p) => p.id !== meta.clientId);
+  if (room.players.length === 0) {
+    xoRooms.delete(code);
+  } else {
+    broadcastXoState(room);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Express App & Real API Proxy Routes
+// ---------------------------------------------------------------------------
+async function bootstrap() {
+  const app = express();
+  app.use(express.json());
+
+  // 1) Eitaa initData HMAC-SHA256 verification route
+  app.post('/api/eitaa/verify', (req, res) => {
+    const { initData } = req.body as { initData?: string };
+    const botToken = process.env.EITAA_BOT_TOKEN;
+    if (!initData || typeof initData !== 'string') {
+      res.json({ verified: false, mode: 'browser' });
+      return;
+    }
+    if (!botToken) {
+      res.json({ verified: false, mode: 'unconfigured' });
+      return;
+    }
+    try {
+      const params = new URLSearchParams(initData);
+      const hash = params.get('hash');
+      if (!hash) {
+        res.status(400).json({ verified: false, error: 'missing_hash' });
+        return;
+      }
+      params.delete('hash');
+      const dataCheckString = Array.from(params.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k}=${v}`)
+        .join('\n');
+
+      const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+      const computedHash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
+
+      const match =
+        computedHash.length === hash.length &&
+        crypto.timingSafeEqual(Buffer.from(computedHash), Buffer.from(hash));
+
+      res.json({ verified: match, mode: 'eitaa' });
+    } catch {
+      res.status(500).json({ verified: false, error: 'verify_failed' });
+    }
+  });
+
+  // 2) Live Weather Proxy (Open-Meteo — no API key needed)
+  const CITY_COORDS: Record<string, { name: string; lat: number; lon: number; fallbackTemp: number; fallbackCode: number }> = {
+    tehran: { name: 'تهران', lat: 35.6892, lon: 51.389, fallbackTemp: 14, fallbackCode: 2 },
+    mashhad: { name: 'مشهد', lat: 36.2605, lon: 59.6168, fallbackTemp: 11, fallbackCode: 3 },
+    isfahan: { name: 'اصفهان', lat: 32.6546, lon: 51.668, fallbackTemp: 15, fallbackCode: 0 },
+    shiraz: { name: 'شیراز', lat: 29.5918, lon: 52.5837, fallbackTemp: 18, fallbackCode: 1 },
+    tabriz: { name: 'تبریز', lat: 38.0962, lon: 46.2738, fallbackTemp: 6, fallbackCode: 61 },
+    rasht: { name: 'رشت', lat: 37.2808, lon: 49.5832, fallbackTemp: 13, fallbackCode: 61 },
+    ahvaz: { name: 'اهواز', lat: 31.3183, lon: 48.6706, fallbackTemp: 24, fallbackCode: 0 },
+    bandar: { name: 'بندرعباس', lat: 27.1865, lon: 56.2808, fallbackTemp: 26, fallbackCode: 1 },
+  };
+
+  const WEATHER_TTL_MS = 5 * 60_000;
+  const weatherCache = new Map<string, { expiresAt: number; payload: unknown }>();
+  const weatherInFlight = new Map<string, Promise<unknown>>();
+
+  app.get('/api/weather', async (req, res) => {
+    const cityKey = String(req.query.city || 'tehran').toLowerCase();
+    const city = CITY_COORDS[cityKey] || CITY_COORDS.tehran;
+    const normalizedKey = CITY_COORDS[cityKey] ? cityKey : 'tehran';
+    const cached = weatherCache.get(normalizedKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.setHeader('Cache-Control', 'public, max-age=120');
+      res.json(cached.payload);
+      return;
+    }
+    try {
+      let pending = weatherInFlight.get(normalizedKey);
+      if (!pending) {
+        pending = (async () => {
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 4500);
+          try {
+            const url =
+              `https://api.open-meteo.com/v1/forecast?latitude=${city.lat}&longitude=${city.lon}` +
+              `&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,pressure_msl` +
+              `&hourly=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,uv_index_max,sunrise,sunset` +
+              `&timezone=Asia%2FTehran&forecast_days=7`;
+            const response = await fetch(url, { signal: controller.signal });
+            if (!response.ok) throw new Error('upstream_error');
+            const data = await response.json();
+            const payload = {
+              source: 'live',
+              cityKey: normalizedKey,
+              cityName: city.name,
+              updatedAt: Date.now(),
+              data,
+            };
+            weatherCache.set(normalizedKey, { expiresAt: Date.now() + WEATHER_TTL_MS, payload });
+            return payload;
+          } finally {
+            clearTimeout(timeout);
+            weatherInFlight.delete(normalizedKey);
+          }
+        })();
+        weatherInFlight.set(normalizedKey, pending);
+      }
+      const payload = await pending;
+      res.setHeader('Cache-Control', 'public, max-age=120');
+      res.json(payload);
+    } catch {
+      // Deterministic realistic fallback when container has no external internet
+      const now = new Date();
+      const base = city.fallbackTemp;
+      const hourlyTimes: string[] = [];
+      const hourlyTemps: number[] = [];
+      const hourlyCodes: number[] = [];
+      for (let i = 0; i < 24; i++) {
+        const d = new Date(now.getTime() + i * 3600_000);
+        hourlyTimes.push(d.toISOString());
+        const curve = Math.sin(((d.getHours() - 6) / 24) * Math.PI * 2);
+        hourlyTemps.push(Math.round((base + curve * 5) * 10) / 10);
+        hourlyCodes.push(city.fallbackCode);
+      }
+      const dailyTimes: string[] = [];
+      const dailyMax: number[] = [];
+      const dailyMin: number[] = [];
+      const dailyCodes: number[] = [];
+      const dailyUv: number[] = [];
+      const sunrises: string[] = [];
+      const sunsets: string[] = [];
+      for (let i = 0; i < 7; i++) {
+        const d = new Date(now.getTime() + i * 86400_000);
+        const isoDate = d.toISOString().slice(0, 10);
+        dailyTimes.push(isoDate);
+        dailyMax.push(base + 5 + ((i * 2) % 4) - 1);
+        dailyMin.push(base - 4 + (i % 3));
+        dailyCodes.push(i === 2 ? 2 : i === 4 ? 61 : city.fallbackCode);
+        dailyUv.push(Math.max(2, 6 - (i % 3)));
+        sunrises.push(`${isoDate}T06:48`);
+        sunsets.push(`${isoDate}T17:16`);
+      }
+
+      res.json({
+        source: 'cached',
+        cityKey,
+        cityName: city.name,
+        updatedAt: Date.now(),
+        data: {
+          current: {
+            temperature_2m: base,
+            apparent_temperature: base - 1,
+            relative_humidity_2m: cityKey === 'rasht' ? 78 : cityKey === 'bandar' ? 68 : 42,
+            weather_code: city.fallbackCode,
+            wind_speed_10m: cityKey === 'tehran' ? 14 : 11,
+            pressure_msl: 1016,
+          },
+          hourly: { time: hourlyTimes, temperature_2m: hourlyTemps, weather_code: hourlyCodes },
+          daily: {
+            time: dailyTimes,
+            weather_code: dailyCodes,
+            temperature_2m_max: dailyMax,
+            temperature_2m_min: dailyMin,
+            uv_index_max: dailyUv,
+            sunrise: sunrises,
+            sunset: sunsets,
+          },
+        },
+      });
+    }
+  });
+
+  // 3) Live Markets Proxy (CoinGecko public API + 60s TTL cache & in-flight deduplication)
+  const MARKETS_TTL_MS = 60_000;
+  let marketsCache: { expiresAt: number; payload: unknown } | null = null;
+  let marketsInFlight: Promise<unknown> | null = null;
+
+  app.get('/api/markets', async (_req, res) => {
+    if (marketsCache && marketsCache.expiresAt > Date.now()) {
+      res.setHeader('Cache-Control', 'public, max-age=30');
+      res.json(marketsCache.payload);
+      return;
+    }
+
+    const baseline = [
+      { id: 'usd', symbol: 'USD', name: 'دلار آمریکا', category: 'forex', price: 82450, unit: 'تومان', change24h: 1.15, spark: [80900, 81150, 81600, 81400, 81900, 82200, 82450] },
+      { id: 'eur', symbol: 'EUR', name: 'یورو اروپا', category: 'forex', price: 89300, unit: 'تومان', change24h: 0.84, spark: [88100, 88450, 88700, 88600, 88950, 89100, 89300] },
+      { id: 'aed', symbol: 'AED', name: 'درهم امارات', category: 'forex', price: 22480, unit: 'تومان', change24h: 1.05, spark: [22100, 22180, 22290, 22260, 22350, 22410, 22480] },
+      { id: 'gbp', symbol: 'GBP', name: 'پوند انگلیس', category: 'forex', price: 104600, unit: 'تومان', change24h: -0.32, spark: [105100, 105000, 104850, 104900, 104750, 104650, 104600] },
+      { id: 'gold18', symbol: 'G18', name: 'طلای ۱۸ عیار', category: 'gold', price: 5480000, unit: 'تومان', change24h: 1.92, spark: [5320000, 5350000, 5390000, 5375000, 5420000, 5455000, 5480000] },
+      { id: 'emami', symbol: 'COIN', name: 'سکه امامی', category: 'gold', price: 59850000, unit: 'تومان', change24h: 1.48, spark: [58600000, 58850000, 59100000, 59000000, 59400000, 59600000, 59850000] },
+      { id: 'ons', symbol: 'XAU', name: 'انس جهانی طلا', category: 'gold', price: 2684.5, unit: 'دلار', change24h: 0.62, spark: [2661, 2666, 2670, 2668, 2675, 2680, 2684.5] },
+      { id: 'btc', symbol: 'BTC', name: 'بیت‌کوین', category: 'crypto', price: 96420, unit: 'دلار', change24h: 2.34, spark: [93500, 94100, 94800, 94600, 95400, 96000, 96420] },
+      { id: 'eth', symbol: 'ETH', name: 'اتریوم', category: 'crypto', price: 3418, unit: 'دلار', change24h: 1.74, spark: [3320, 3345, 3370, 3358, 3388, 3402, 3418] },
+      { id: 'sol', symbol: 'SOL', name: 'سولانا', category: 'crypto', price: 196.4, unit: 'دلار', change24h: -1.18, spark: [201.2, 200.1, 199.4, 198.8, 198.2, 197.1, 196.4] },
+      { id: 'ton', symbol: 'TON', name: 'تون‌کوین', category: 'crypto', price: 5.74, unit: 'دلار', change24h: 3.12, spark: [5.48, 5.52, 5.58, 5.61, 5.66, 5.71, 5.74] },
+      { id: 'usdt', symbol: 'USDT', name: 'تتر (دلار دیجیتال)', category: 'crypto', price: 82620, unit: 'تومان', change24h: 0.94, spark: [81600, 81800, 82000, 82100, 82280, 82460, 82620] },
+    ];
+
+    try {
+      if (!marketsInFlight) {
+        marketsInFlight = (async () => {
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 4500);
+          try {
+            const url =
+              'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,the-open-network&vs_currencies=usd&include_24hr_change=true';
+            const response = await fetch(url, { signal: controller.signal });
+            if (!response.ok) throw new Error('cg_error');
+            const data = await response.json();
+
+            const updated = baseline.map((item) => {
+              if (item.id === 'btc' && data.bitcoin?.usd) {
+                return {
+                  ...item,
+                  price: Math.round(data.bitcoin.usd),
+                  change24h: Number((data.bitcoin.usd_24h_change ?? item.change24h).toFixed(2)),
+                };
+              }
+              if (item.id === 'eth' && data.ethereum?.usd) {
+                return {
+                  ...item,
+                  price: Math.round(data.ethereum.usd),
+                  change24h: Number((data.ethereum.usd_24h_change ?? item.change24h).toFixed(2)),
+                };
+              }
+              if (item.id === 'sol' && data.solana?.usd) {
+                return {
+                  ...item,
+                  price: Number(data.solana.usd.toFixed(2)),
+                  change24h: Number((data.solana.usd_24h_change ?? item.change24h).toFixed(2)),
+                };
+              }
+              if (item.id === 'ton' && data['the-open-network']?.usd) {
+                return {
+                  ...item,
+                  price: Number(data['the-open-network'].usd.toFixed(2)),
+                  change24h: Number((data['the-open-network'].usd_24h_change ?? item.change24h).toFixed(2)),
+                };
+              }
+              return item;
+            });
+
+            const payload = { source: 'live-crypto', updatedAt: Date.now(), items: updated };
+            marketsCache = { expiresAt: Date.now() + MARKETS_TTL_MS, payload };
+            return payload;
+          } finally {
+            clearTimeout(timeout);
+            marketsInFlight = null;
+          }
+        })();
+      }
+      const payload = await marketsInFlight;
+      res.setHeader('Cache-Control', 'public, max-age=30');
+      res.json(payload);
+    } catch {
+      const fallback = { source: 'reference', updatedAt: Date.now(), items: baseline };
+      marketsCache = { expiresAt: Date.now() + 20_000, payload: fallback };
+      res.json(fallback);
+    }
+  });
+
+  // 4) Public Spy rooms list endpoint
+  app.get('/api/spy/rooms', (_req, res) => {
+    res.json({ rooms: buildSpyPublicRooms() });
+  });
+
+  // 5) Public Site Configuration (read-only safe config)
+  app.get('/api/site/config', (_req, res) => {
+    res.json({ config: loadSiteConfig() });
+  });
+
+  // 6) Admin Panel Auth & Management Routes (Bearer token required on mutations)
+  const extractBearer = (req: express.Request): string | undefined => {
+    const auth = req.headers.authorization;
+    if (!auth || !auth.startsWith('Bearer ')) return undefined;
+    return auth.slice(7).trim();
+  };
+
+  const requireAdmin: express.RequestHandler = (req, res, next) => {
+    const token = extractBearer(req);
+    if (!verifyAdminToken(token)) {
+      res.status(401).json({ error: 'unauthorized', message: 'نشست مدیریت معتبر نیست. لطفاً دوباره وارد شوید.' });
+      return;
+    }
+    next();
+  };
+
+  const broadcastSiteConfig = () => {
+    const config = loadSiteConfig();
+    for (const ws of clientMap.keys()) {
+      safeSend(ws, { type: 'site:config', config });
+    }
+  };
+
+  app.get('/api/admin/status', (_req, res) => {
+    res.json(getAdminAuthStatus());
+  });
+
+  app.post('/api/admin/setup', (req, res) => {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const result = claimFirstAdminPassword(password);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    const session = issueAdminToken();
+    res.json({ token: session.token, expiresAt: session.expiresAt, status: getAdminAuthStatus() });
+  });
+
+  app.post('/api/admin/login', (req, res) => {
+    const status = getAdminAuthStatus();
+    if (!status.configured) {
+      res.status(409).json({ error: 'ابتدا باید رمز عبور مدیر تنظیم شود.' });
+      return;
+    }
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!verifyAdminPassword(password)) {
+      res.status(401).json({ error: 'رمز عبور نادرست است.' });
+      return;
+    }
+    const session = issueAdminToken();
+    res.json({ token: session.token, expiresAt: session.expiresAt, status });
+  });
+
+  app.post('/api/admin/logout', (req, res) => {
+    revokeAdminToken(extractBearer(req));
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+    const config = loadSiteConfig();
+    res.json({
+      config,
+      metrics: {
+        onlineClients: clientMap.size,
+        spyRoomsCount: spyRooms.size,
+        xoRoomsCount: xoRooms.size,
+        uptimeSec: Math.round(process.uptime()),
+        authSource: getAdminAuthStatus().source,
+      },
+      spyRooms: buildSpyPublicRooms(),
+      xoRooms: Array.from(xoRooms.values()).map((r) => ({
+        code: r.code,
+        playerCount: r.players.length,
+        winner: r.winner,
+      })),
+    });
+  });
+
+  app.put('/api/admin/config', requireAdmin, (req, res) => {
+    try {
+      const next = saveSiteConfig(req.body?.config ?? req.body);
+      broadcastSiteConfig();
+      res.json({ config: next });
+    } catch {
+      res.status(400).json({ error: 'ساختار تنظیمات نامعتبر است.' });
+    }
+  });
+
+  app.post('/api/admin/reset', requireAdmin, (_req, res) => {
+    const next = resetSiteConfig();
+    broadcastSiteConfig();
+    res.json({ config: next });
+  });
+
+  app.delete('/api/admin/spy/:code', requireAdmin, (req, res) => {
+    const code = String(req.params.code || '').toUpperCase();
+    const room = spyRooms.get(code);
+    if (!room) {
+      res.status(404).json({ error: 'اتاق پیدا نشد.' });
+      return;
+    }
+    clearRoomTimer(room);
+    for (const p of room.players.values()) {
+      safeSend(p.ws, { type: 'spy:left' });
+      const meta = clientMap.get(p.ws);
+      if (meta) meta.spyRoomCode = null;
+    }
+    spyRooms.delete(code);
+    broadcastSpyRoomList();
+    res.json({ ok: true });
+  });
+
+  // -------------------------------------------------------------------------
+  // Vite dev middleware or production static serve
+  // -------------------------------------------------------------------------
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(
+        express.static(distDir, {
+          maxAge: '1h',
+          setHeaders: (res, filePath) => {
+            if (filePath.includes(`${path.sep}assets${path.sep}`) && !filePath.includes(`${path.sep}src${path.sep}assets${path.sep}`)) {
+              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            } else if (filePath.endsWith('.jpg') || filePath.endsWith('.png') || filePath.endsWith('.webp')) {
+              res.setHeader('Cache-Control', 'public, max-age=604800');
+            }
+          },
+        })
+      );
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // HTTP Server + WebSocket Server (/ws)
+  // -------------------------------------------------------------------------
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  wss.on('connection', (ws) => {
+    const clientId = `u-${crypto.randomUUID().slice(0, 8)}`;
+    const meta: ClientMeta = {
+      clientId,
+      name: `بازیکن ${Math.floor(Math.random() * 89 + 10)}`,
+      avatarColor: AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)],
+      spyRoomCode: null,
+      xoRoomCode: null,
+    };
+    clientMap.set(ws, meta);
+
+    safeSend(ws, {
+      type: 'welcome',
+      clientId,
+      name: meta.name,
+      avatarColor: meta.avatarColor,
+      rooms: buildSpyPublicRooms(),
+      siteConfig: loadSiteConfig(),
+    });
+
+    ws.on('message', (raw) => {
+      let msg: Record<string, any>;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+
+      switch (msg.type) {
+        case 'profile:update': {
+          if (typeof msg.name === 'string' && msg.name.trim()) {
+            meta.name = msg.name.trim().slice(0, 24);
+          }
+          if (typeof msg.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(msg.avatarColor)) {
+            meta.avatarColor = msg.avatarColor;
+          }
+          if (meta.spyRoomCode) {
+            const room = spyRooms.get(meta.spyRoomCode);
+            const p = room?.players.get(meta.clientId);
+            if (room && p) {
+              p.name = meta.name;
+              p.avatarColor = meta.avatarColor;
+              broadcastSpyState(room);
+            }
+          }
+          break;
+        }
+
+        case 'spy:list_rooms': {
+          safeSend(ws, { type: 'spy:rooms', rooms: buildSpyPublicRooms() });
+          break;
+        }
+
+        case 'spy:create': {
+          removePlayerFromSpyRoom(ws, meta);
+          if (typeof msg.name === 'string' && msg.name.trim()) {
+            meta.name = msg.name.trim().slice(0, 24);
+          }
+          let code = generateRoomCode(4);
+          while (spyRooms.has(code)) code = generateRoomCode(4);
+
+          const pack = (['all', 'public', 'travel', 'iran', 'work'].includes(msg.pack)
+            ? msg.pack
+            : 'all') as SpyRoomServer['pack'];
+          const durationSec = [180, 300, 480].includes(Number(msg.durationSec))
+            ? Number(msg.durationSec)
+            : 300;
+          const spyCount = Number(msg.spyCount) === 2 ? 2 : 1;
+          const title = typeof msg.title === 'string' && msg.title.trim()
+            ? msg.title.trim().slice(0, 32)
+            : `اتاق ${meta.name}`;
+
+          const room: SpyRoomServer = {
+            code,
+            title,
+            hostId: meta.clientId,
+            phase: 'lobby',
+            spyCount,
+            durationSec,
+            pack,
+            locationId: null,
+            locationName: null,
+            startedAt: null,
+            endsAt: null,
+            players: new Map(),
+            messages: [],
+            roundNumber: 0,
+            result: null,
+            createdAt: Date.now(),
+          };
+          room.players.set(meta.clientId, {
+            id: meta.clientId,
+            name: meta.name,
+            avatarColor: meta.avatarColor,
+            ws,
+            isHost: true,
+            isSpy: false,
+            role: 'شهروند',
+            voiceJoined: false,
+            isMuted: false,
+            isSpeaking: false,
+            voteTarget: null,
+          });
+          appendSystemMessage(room, `${meta.name} اتاق ${code} را ساخت.`);
+          spyRooms.set(code, room);
+          meta.spyRoomCode = code;
+          broadcastSpyState(room);
+          broadcastSpyRoomList();
+          break;
+        }
+
+        case 'spy:join': {
+          const code = String(msg.code || '').trim().toUpperCase();
+          const room = spyRooms.get(code);
+          if (!room) {
+            safeSend(ws, { type: 'spy:error', message: 'اتاقی با این کد پیدا نشد.' });
+            return;
+          }
+          if (room.players.size >= 12) {
+            safeSend(ws, { type: 'spy:error', message: 'ظرفیت این اتاق تکمیل است.' });
+            return;
+          }
+          removePlayerFromSpyRoom(ws, meta);
+          if (typeof msg.name === 'string' && msg.name.trim()) {
+            meta.name = msg.name.trim().slice(0, 24);
+          }
+          room.players.set(meta.clientId, {
+            id: meta.clientId,
+            name: meta.name,
+            avatarColor: meta.avatarColor,
+            ws,
+            isHost: false,
+            isSpy: false,
+            role: 'شهروند',
+            voiceJoined: false,
+            isMuted: false,
+            isSpeaking: false,
+            voteTarget: null,
+          });
+          meta.spyRoomCode = code;
+          appendSystemMessage(room, `${meta.name} به اتاق پیوست.`);
+          broadcastSpyState(room);
+          broadcastSpyRoomList();
+          break;
+        }
+
+        case 'spy:leave': {
+          removePlayerFromSpyRoom(ws, meta);
+          safeSend(ws, { type: 'spy:left' });
+          break;
+        }
+
+        case 'spy:update_settings': {
+          if (!meta.spyRoomCode) return;
+          const room = spyRooms.get(meta.spyRoomCode);
+          if (!room || room.hostId !== meta.clientId || room.phase !== 'lobby') return;
+          if (['all', 'public', 'travel', 'iran', 'work'].includes(msg.pack)) {
+            room.pack = msg.pack;
+          }
+          if ([180, 300, 480].includes(Number(msg.durationSec))) {
+            room.durationSec = Number(msg.durationSec);
+          }
+          if (Number(msg.spyCount) === 1 || Number(msg.spyCount) === 2) {
+            room.spyCount = Number(msg.spyCount);
+          }
+          broadcastSpyState(room);
+          broadcastSpyRoomList();
+          break;
+        }
+
+        case 'spy:start': {
+          if (!meta.spyRoomCode) return;
+          const room = spyRooms.get(meta.spyRoomCode);
+          if (!room || room.hostId !== meta.clientId) return;
+          if (room.players.size < 2) {
+            safeSend(ws, { type: 'spy:error', message: 'برای شروع بازی حداقل ۲ بازیکن لازم است.' });
+            return;
+          }
+          const pool = getPackLocations(room.pack);
+          const location = pool[Math.floor(Math.random() * pool.length)] || SPY_LOCATIONS[0];
+          const playerList = Array.from(room.players.values()).map((p) => ({ id: p.id, name: p.name }));
+          const assignments = assignSpyRoles(playerList, room.spyCount, location);
+
+          room.locationId = location.id;
+          room.locationName = location.name;
+          room.phase = 'playing';
+          room.roundNumber += 1;
+          room.result = null;
+          room.startedAt = Date.now();
+          room.endsAt = room.startedAt + room.durationSec * 1000;
+
+          for (const a of assignments) {
+            const p = room.players.get(a.playerId);
+            if (p) {
+              p.isSpy = a.isSpy;
+              p.role = a.role;
+              p.voteTarget = null;
+            }
+          }
+
+          clearRoomTimer(room);
+          room.timer = setTimeout(() => {
+            if (room.phase === 'playing' || room.phase === 'voting') {
+              finishSpyRound(room, 'spy', 'time_up');
+            }
+          }, room.durationSec * 1000);
+
+          appendSystemMessage(room, `دور ${room.roundNumber} شروع شد! کارت نقش خود را مخفیانه ببینید.`);
+          broadcastSpyState(room);
+          broadcastSpyRoomList();
+          break;
+        }
+
+        case 'spy:chat': {
+          if (!meta.spyRoomCode) return;
+          const room = spyRooms.get(meta.spyRoomCode);
+          if (!room) return;
+          const text = String(msg.text || '').trim().slice(0, 260);
+          if (!text) return;
+          const id = typeof msg.id === 'string' && msg.id.length <= 64 ? msg.id : `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          // Idempotency check
+          if (room.messages.some((m) => m.id === id)) return;
+          const sender = room.players.get(meta.clientId);
+          if (!sender) return;
+          room.messages.push({
+            id,
+            senderId: sender.id,
+            senderName: sender.name,
+            senderColor: sender.avatarColor,
+            text,
+            timestamp: Date.now(),
+            kind: 'chat',
+          });
+          if (room.messages.length > 150) room.messages.splice(0, room.messages.length - 150);
+          broadcastSpyState(room);
+          break;
+        }
+
+        case 'spy:start_vote': {
+          if (!meta.spyRoomCode) return;
+          const room = spyRooms.get(meta.spyRoomCode);
+          if (!room || room.phase !== 'playing') return;
+          room.phase = 'voting';
+          for (const p of room.players.values()) p.voteTarget = null;
+          appendSystemMessage(room, `${meta.name} درخواست رای‌گیری داد! مشکوک‌ترین نفر را انتخاب کنید.`);
+          broadcastSpyState(room);
+          break;
+        }
+
+        case 'spy:vote': {
+          if (!meta.spyRoomCode) return;
+          const room = spyRooms.get(meta.spyRoomCode);
+          if (!room || room.phase !== 'voting') return;
+          const voter = room.players.get(meta.clientId);
+          if (!voter) return;
+          const targetId = String(msg.targetId || '');
+          if (targetId !== 'skip' && !room.players.has(targetId)) return;
+          voter.voteTarget = targetId;
+
+          const allVoted = Array.from(room.players.values()).every((p) => p.voteTarget !== null);
+          if (allVoted) {
+            const votes: Record<string, string> = {};
+            for (const p of room.players.values()) {
+              if (p.voteTarget) votes[p.id] = p.voteTarget;
+            }
+            const tally = tallyVotes(votes);
+            const spyIds = Array.from(room.players.values())
+              .filter((p) => p.isSpy)
+              .map((p) => p.id);
+            const outcome = resolveVoteOutcome(tally.accusedId, spyIds);
+            const accusedName = tally.accusedId ? room.players.get(tally.accusedId)?.name : undefined;
+            finishSpyRound(room, outcome.winner, outcome.reason, { accusedName });
+          } else {
+            broadcastSpyState(room);
+          }
+          break;
+        }
+
+        case 'spy:guess': {
+          if (!meta.spyRoomCode) return;
+          const room = spyRooms.get(meta.spyRoomCode);
+          if (!room || (room.phase !== 'playing' && room.phase !== 'voting')) return;
+          const player = room.players.get(meta.clientId);
+          if (!player || !player.isSpy || !room.locationId) return;
+          const guessedId = String(msg.locationId || '');
+          const guessedLoc = SPY_LOCATIONS.find((l) => l.id === guessedId);
+          const winner = resolveSpyGuess(guessedId, room.locationId);
+          finishSpyRound(
+            room,
+            winner,
+            winner === 'spy' ? 'spy_guessed' : 'spy_failed_guess',
+            { guessedLocationName: guessedLoc?.name || 'نامشخص' }
+          );
+          break;
+        }
+
+        case 'spy:next_round': {
+          if (!meta.spyRoomCode) return;
+          const room = spyRooms.get(meta.spyRoomCode);
+          if (!room || room.hostId !== meta.clientId) return;
+          clearRoomTimer(room);
+          room.phase = 'lobby';
+          room.locationId = null;
+          room.locationName = null;
+          room.startedAt = null;
+          room.endsAt = null;
+          room.result = null;
+          for (const p of room.players.values()) {
+            p.isSpy = false;
+            p.role = 'شهروند';
+            p.voteTarget = null;
+          }
+          appendSystemMessage(room, 'اتاق برای دور جدید آماده شد.');
+          broadcastSpyState(room);
+          broadcastSpyRoomList();
+          break;
+        }
+
+        // -------------------------------------------------------------------
+        // WebRTC Live Voice Signaling inside Spy rooms
+        // -------------------------------------------------------------------
+        case 'spy:voice_join': {
+          if (!meta.spyRoomCode) return;
+          const room = spyRooms.get(meta.spyRoomCode);
+          const player = room?.players.get(meta.clientId);
+          if (!room || !player) return;
+          player.voiceJoined = true;
+          player.isMuted = Boolean(msg.isMuted);
+          const existingPeers = Array.from(room.players.values())
+            .filter((p) => p.id !== player.id && p.voiceJoined)
+            .map((p) => p.id);
+          safeSend(ws, { type: 'voice:peers', peers: existingPeers });
+          for (const other of room.players.values()) {
+            if (other.id !== player.id && other.voiceJoined) {
+              safeSend(other.ws, { type: 'voice:peer_joined', peerId: player.id });
+            }
+          }
+          broadcastSpyState(room);
+          broadcastSpyRoomList();
+          break;
+        }
+
+        case 'spy:voice_leave': {
+          if (!meta.spyRoomCode) return;
+          const room = spyRooms.get(meta.spyRoomCode);
+          const player = room?.players.get(meta.clientId);
+          if (!room || !player) return;
+          player.voiceJoined = false;
+          player.isSpeaking = false;
+          for (const other of room.players.values()) {
+            if (other.id !== player.id) {
+              safeSend(other.ws, { type: 'voice:peer_left', peerId: player.id });
+            }
+          }
+          broadcastSpyState(room);
+          broadcastSpyRoomList();
+          break;
+        }
+
+        case 'spy:voice_mute': {
+          if (!meta.spyRoomCode) return;
+          const room = spyRooms.get(meta.spyRoomCode);
+          const player = room?.players.get(meta.clientId);
+          if (!room || !player) return;
+          player.isMuted = Boolean(msg.isMuted);
+          if (player.isMuted) player.isSpeaking = false;
+          broadcastSpyState(room);
+          break;
+        }
+
+        case 'spy:voice_speaking': {
+          if (!meta.spyRoomCode) return;
+          const room = spyRooms.get(meta.spyRoomCode);
+          const player = room?.players.get(meta.clientId);
+          if (!room || !player) return;
+          const nextSpeaking = Boolean(msg.speaking) && !player.isMuted && player.voiceJoined;
+          if (player.isSpeaking !== nextSpeaking) {
+            player.isSpeaking = nextSpeaking;
+            broadcastSpyState(room);
+          }
+          break;
+        }
+
+        case 'webrtc:offer':
+        case 'webrtc:answer':
+        case 'webrtc:ice': {
+          if (!meta.spyRoomCode) return;
+          const room = spyRooms.get(meta.spyRoomCode);
+          if (!room) return;
+          const target = room.players.get(String(msg.targetId || ''));
+          if (target) {
+            safeSend(target.ws, {
+              type: msg.type,
+              fromId: meta.clientId,
+              data: msg.data,
+            });
+          }
+          break;
+        }
+
+        // -------------------------------------------------------------------
+        // Online Multiplayer Tic-Tac-Toe (XO)
+        // -------------------------------------------------------------------
+        case 'xo:create': {
+          removePlayerFromXoRoom(meta);
+          let code = generateRoomCode(4);
+          while (xoRooms.has(code)) code = generateRoomCode(4);
+          const room: XoRoomServer = {
+            code,
+            board: Array(9).fill(null),
+            turn: 'X',
+            players: [{ id: meta.clientId, name: meta.name, mark: 'X', ws }],
+            scores: { X: 0, O: 0, draw: 0 },
+            winner: null,
+            winLine: null,
+          };
+          xoRooms.set(code, room);
+          meta.xoRoomCode = code;
+          broadcastXoState(room);
+          break;
+        }
+
+        case 'xo:join': {
+          const code = String(msg.code || '').trim().toUpperCase();
+          const room = xoRooms.get(code);
+          if (!room) {
+            safeSend(ws, { type: 'xo:error', message: 'اتاق دوز پیدا نشد.' });
+            return;
+          }
+          if (room.players.length >= 2) {
+            safeSend(ws, { type: 'xo:error', message: 'این اتاق پر است.' });
+            return;
+          }
+          removePlayerFromXoRoom(meta);
+          const mark = room.players.some((p) => p.mark === 'X') ? 'O' : 'X';
+          room.players.push({ id: meta.clientId, name: meta.name, mark, ws });
+          meta.xoRoomCode = code;
+          broadcastXoState(room);
+          break;
+        }
+
+        case 'xo:move': {
+          if (!meta.xoRoomCode) return;
+          const room = xoRooms.get(meta.xoRoomCode);
+          if (!room || room.winner || room.players.length < 2) return;
+          const player = room.players.find((p) => p.id === meta.clientId);
+          if (!player || player.mark !== room.turn) return;
+          const index = Number(msg.index);
+          if (index < 0 || index > 8 || room.board[index] !== null) return;
+          room.board[index] = player.mark;
+          const check = checkWinnerXO(room.board);
+          if (check.winner) {
+            room.winner = check.winner;
+            room.winLine = check.line;
+            room.scores[check.winner] += 1;
+          } else {
+            room.turn = room.turn === 'X' ? 'O' : 'X';
+          }
+          broadcastXoState(room);
+          break;
+        }
+
+        case 'xo:rematch': {
+          if (!meta.xoRoomCode) return;
+          const room = xoRooms.get(meta.xoRoomCode);
+          if (!room) return;
+          room.board = Array(9).fill(null);
+          room.winner = null;
+          room.winLine = null;
+          room.turn = 'X';
+          broadcastXoState(room);
+          break;
+        }
+
+        case 'xo:leave': {
+          removePlayerFromXoRoom(meta);
+          safeSend(ws, { type: 'xo:left' });
+          break;
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      removePlayerFromSpyRoom(ws, meta);
+      removePlayerFromXoRoom(meta);
+      clientMap.delete(ws);
+    });
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`EitaaOS server listening on http://localhost:${PORT}`);
+  });
+}
+
+bootstrap().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
