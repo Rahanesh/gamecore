@@ -8,6 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { triggerHaptic } from '../../utils/eitaa';
+import { apiUrl } from '../../utils/api';
 
 export interface MarketItem {
   id: string;
@@ -111,7 +112,7 @@ export function MarketsApp() {
   const loadMarkets = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/markets');
+      const res = await fetch(apiUrl('/api/markets'));
       if (!res.ok) throw new Error('err');
       const json = (await res.json()) as MarketsResponse;
       setData(json);

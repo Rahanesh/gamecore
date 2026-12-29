@@ -29,6 +29,7 @@ import { GENERATED_ASSETS } from './data/assets';
 import { MUSIC_TRACKS, type AnimeSeries } from './data/content';
 import type { AppId, SiteConfig, ThemeMode, WallpaperId } from './types/os';
 import { initEitaaSDK, syncEitaaBackButton, triggerHaptic, type EitaaUser } from './utils/eitaa';
+import { apiUrl, webSocketUrl } from './utils/api';
 import { musicEngine, type MusicTrack } from './utils/musicEngine';
 import { playWin, setSfxMuted } from './utils/soundFx';
 import { AppIconButton, OS_APPS } from './components/os/AppIcon';
@@ -232,7 +233,7 @@ export default function App() {
   // Load persisted server SiteConfig + subscribe to live config broadcasts
   useEffect(() => {
     const controller = new AbortController();
-    fetch('/api/site/config', { signal: controller.signal })
+    fetch(apiUrl('/api/site/config'), { signal: controller.signal })
       .then((r) => r.json())
       .then((json) => {
         if (json?.config) {
@@ -245,10 +246,9 @@ export default function App() {
       })
       .catch(() => {});
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     let ws: WebSocket | null = null;
     try {
-      ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      ws = new WebSocket(webSocketUrl());
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
@@ -363,7 +363,7 @@ export default function App() {
   // Fetch initial widget summaries with AbortController cleanup
   useEffect(() => {
     const controller = new AbortController();
-    fetch('/api/weather?city=tehran', { signal: controller.signal })
+    fetch(apiUrl('/api/weather?city=tehran'), { signal: controller.signal })
       .then((r) => r.json())
       .then((json) => {
         const temp = Math.round(json?.data?.current?.temperature_2m ?? 14);
@@ -381,7 +381,7 @@ export default function App() {
       })
       .catch(() => {});
 
-    fetch('/api/markets', { signal: controller.signal })
+    fetch(apiUrl('/api/markets'), { signal: controller.signal })
       .then((r) => r.json())
       .then((json) => {
         const items = (json?.items || []) as Array<{ id: string; symbol: string; name: string; price: number; unit: string; change24h: number }>;

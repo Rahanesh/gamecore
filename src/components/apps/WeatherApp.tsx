@@ -16,6 +16,7 @@ import {
   Snowflake,
 } from 'lucide-react';
 import { triggerHaptic } from '../../utils/eitaa';
+import { apiUrl } from '../../utils/api';
 
 interface WeatherDataPayload {
   source: 'live' | 'cached';
@@ -113,7 +114,7 @@ export function WeatherApp() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/weather?city=${encodeURIComponent(targetCity)}`);
+      const res = await fetch(apiUrl(`/api/weather?city=${encodeURIComponent(targetCity)}`));
       if (!res.ok) throw new Error('fetch_failed');
       const json = (await res.json()) as WeatherDataPayload;
       setPayload(json);

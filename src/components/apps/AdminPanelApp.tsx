@@ -20,6 +20,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { AppId, CustomAnimeItem, CustomMusicItem, SiteConfig, ThemeMode, WallpaperId } from '../../types/os';
+import { apiUrl } from '../../utils/api';
 import { OS_APPS } from '../os/AppIcon';
 
 interface AdminPanelAppProps {
@@ -99,7 +100,7 @@ export function AdminPanelApp({ siteConfig, onConfigUpdated }: AdminPanelAppProp
   };
 
   useEffect(() => {
-    fetch('/api/admin/status')
+    fetch(apiUrl('/api/admin/status'))
       .then((r) => r.json())
       .then((s) => setAuthStatus(s))
       .catch(() => setAuthStatus({ configured: false, source: 'none' }));
@@ -113,7 +114,7 @@ export function AdminPanelApp({ siteConfig, onConfigUpdated }: AdminPanelAppProp
   const loadOverview = async (activeToken = token) => {
     if (!activeToken) return;
     try {
-      const res = await fetch('/api/admin/overview', {
+      const res = await fetch(apiUrl('/api/admin/overview'), {
         headers: { Authorization: `Bearer ${activeToken}` },
       });
       if (res.status === 401) {
@@ -155,7 +156,7 @@ export function AdminPanelApp({ siteConfig, onConfigUpdated }: AdminPanelAppProp
     }
     setBusy(true);
     try {
-      const res = await fetch('/api/admin/setup', {
+      const res = await fetch(apiUrl('/api/admin/setup'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),
@@ -182,7 +183,7 @@ export function AdminPanelApp({ siteConfig, onConfigUpdated }: AdminPanelAppProp
     setAuthError('');
     setBusy(true);
     try {
-      const res = await fetch('/api/admin/login', {
+      const res = await fetch(apiUrl('/api/admin/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),
@@ -204,7 +205,7 @@ export function AdminPanelApp({ siteConfig, onConfigUpdated }: AdminPanelAppProp
 
   const handleLogout = async () => {
     if (token) {
-      await fetch('/api/admin/logout', {
+      await fetch(apiUrl('/api/admin/logout'), {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => {});
@@ -217,7 +218,7 @@ export function AdminPanelApp({ siteConfig, onConfigUpdated }: AdminPanelAppProp
     if (!token) return;
     setBusy(true);
     try {
-      const res = await fetch('/api/admin/config', {
+      const res = await fetch(apiUrl('/api/admin/config'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -246,7 +247,7 @@ export function AdminPanelApp({ siteConfig, onConfigUpdated }: AdminPanelAppProp
     if (!token) return;
     setBusy(true);
     try {
-      const res = await fetch('/api/admin/reset', {
+      const res = await fetch(apiUrl('/api/admin/reset'), {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -264,7 +265,7 @@ export function AdminPanelApp({ siteConfig, onConfigUpdated }: AdminPanelAppProp
 
   const handleCloseSpyRoom = async (code: string) => {
     if (!token) return;
-    const res = await fetch(`/api/admin/spy/${encodeURIComponent(code)}`, {
+    const res = await fetch(apiUrl(`/api/admin/spy/${encodeURIComponent(code)}`), {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${token}` },
     });

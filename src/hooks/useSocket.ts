@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
+import { webSocketUrl } from '../utils/api';
 
 export type SocketStatus = 'connecting' | 'open' | 'closed';
 
@@ -30,8 +31,7 @@ class SharedSocketClient {
       return;
     }
     if (typeof window === 'undefined') return;
-    const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const url = `${proto}://${window.location.host}/ws`;
+    const url = webSocketUrl();
     this.setStatus('connecting');
     try {
       const ws = new WebSocket(url);

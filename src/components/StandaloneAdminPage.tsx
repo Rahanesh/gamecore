@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ArrowRight, ShieldCheck } from 'lucide-react';
 import { GENERATED_ASSETS } from '../data/assets';
+import { apiUrl, webSocketUrl } from '../utils/api';
 import type { SiteConfig } from '../types/os';
 import { AdminPanelApp } from './apps/AdminPanelApp';
 
@@ -34,17 +35,16 @@ export function StandaloneAdminPage() {
     document.documentElement.classList.add('dark', 'theme-glass');
     document.title = 'پنل مدیریت | ایتا او‌اس';
 
-    fetch('/api/site/config')
+    fetch(apiUrl('/api/site/config'))
       .then((r) => r.json())
       .then((json) => {
         if (json?.config) setSiteConfig(json.config);
       })
       .catch(() => {});
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     let ws: WebSocket | null = null;
     try {
-      ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      ws = new WebSocket(webSocketUrl());
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
