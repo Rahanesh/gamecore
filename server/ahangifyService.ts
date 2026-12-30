@@ -112,7 +112,7 @@ export function isAllowedAudioUrl(raw: string): boolean {
       host === 'ahangify.com' ||
       host.endsWith('.ahangify.com') ||
       host.endsWith('.ahangify.net') ||
-      host.endsWith('.ahangifycdn.com')
+      host.endsWith('.s1cdn.ahangify.com')
     );
   } catch {
     return false;
