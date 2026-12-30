@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   Headphones,
+  KeyRound,
   LogOut,
   MapPin,
   MessageSquare,
@@ -15,9 +16,11 @@ import {
   PhoneOff,
   Play,
   Plus,
+  Radar,
   RefreshCw,
   Send,
   ShieldAlert,
+  Shuffle,
   Users,
   Vote,
   X,
@@ -124,6 +127,15 @@ export function SpyOnlineApp({
   const [newPack, setNewPack] = useState<'all' | 'public' | 'travel' | 'iran' | 'work'>('iran');
   const [newDuration, setNewDuration] = useState(300);
   const [newSpyCount, setNewSpyCount] = useState(1);
+  const [menuTab, setMenuTab] = useState<'random' | 'code'>(initialRoomCode ? 'code' : 'random');
+  const [searching, setSearching] = useState(false);
+  const [searchSec, setSearchSec] = useState(0);
+  const [searchStage, setSearchStage] = useState(0);
+  const [matchFound, setMatchFound] = useState(false);
+  const pendingRoomRef = useRef<SpyRoomState | null>(null);
+  const matchTimerRef = useRef<number | null>(null);
+  const searchingRef = useRef(false);
+  searchingRef.current = searching;
 
   const [chatText, setChatText] = useState('');
   const [roleRevealed, setRoleRevealed] = useState(false);
@@ -149,6 +161,10 @@ export function SpyOnlineApp({
   roomRef.current = room;
 
   const sendRef = useRef<(payload: Record<string, unknown>) => void>(() => {});
+  const onVoiceStatusChangeRef = useRef(onVoiceStatusChange);
+  onVoiceStatusChangeRef.current = onVoiceStatusChange;
+  const voiceActiveRef = useRef(false);
+  voiceActiveRef.current = voiceActive;
 
   const cleanupPeer = useCallback((peerId: string) => {
     const pc = peersRef.current.get(peerId);
@@ -165,6 +181,7 @@ export function SpyOnlineApp({
   }, []);
 
   const stopVoice = useCallback((notifyServer = true) => {
+    const wasActive = voiceActiveRef.current || Boolean(localStreamRef.current) || peersRef.current.size > 0;
     if (vadTimerRef.current !== null) {
       window.clearInterval(vadTimerRef.current);
       vadTimerRef.current = null;
@@ -180,13 +197,18 @@ export function SpyOnlineApp({
       localStreamRef.current.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
     }
-    setVoiceActive(false);
-    setMicMuted(false);
-    onVoiceStatusChange?.(false);
-    if (notifyServer) {
-      sendRef.current({ type: 'spy:voice_leave' });
+    if (wasActive) {
+      voiceActiveRef.current = false;
+      setVoiceActive(false);
+      setMicMuted(false);
+      onVoiceStatusChangeRef.current?.(false);
+      if (notifyServer) {
+        sendRef.current({ type: 'spy:voice_leave' });
+      }
     }
-  }, [cleanupPeer, onVoiceStatusChange]);
+  }, [cleanupPeer]);
+  const stopVoiceRef = useRef(stopVoice);
+  stopVoiceRef.current = stopVoice;
 
   const createPeerConnection = useCallback(
     (peerId: string, initiator: boolean) => {
@@ -254,10 +276,31 @@ export function SpyOnlineApp({
       case 'spy:rooms':
         if (Array.isArray(msg.rooms)) setRooms(msg.rooms);
         break;
+      case 'spy:matched': {
+        setMatchFound(true);
+        playPoint();
+        triggerHaptic('success');
+        if (matchTimerRef.current !== null) window.clearTimeout(matchTimerRef.current);
+        matchTimerRef.current = window.setTimeout(() => {
+          searchingRef.current = false;
+          setSearching(false);
+          setMatchFound(false);
+          if (pendingRoomRef.current) {
+            setRoom(pendingRoomRef.current);
+            pendingRoomRef.current = null;
+          }
+          matchTimerRef.current = null;
+        }, 1250);
+        break;
+      }
       case 'spy:state': {
         const nextRoom = msg.room as SpyRoomState;
         setError(null);
         const prevPhase = roomRef.current?.phase;
+        if (searchingRef.current) {
+          pendingRoomRef.current = nextRoom;
+          break;
+        }
         setRoom(nextRoom);
         if (prevPhase !== nextRoom.phase) {
           if (nextRoom.phase === 'playing') {
@@ -281,6 +324,9 @@ export function SpyOnlineApp({
       case 'spy:left':
         stopVoice(false);
         setRoom(null);
+        setSearching(false);
+        setMatchFound(false);
+        pendingRoomRef.current = null;
         setCrossedIds([]);
         setRoleRevealed(false);
         break;
@@ -333,12 +379,28 @@ export function SpyOnlineApp({
   });
   sendRef.current = send;
 
-  // Cleanup voice on unmount
+  // Cleanup voice and matchmaking timers only on unmount
   useEffect(() => {
     return () => {
-      stopVoice(true);
+      if (matchTimerRef.current !== null) window.clearTimeout(matchTimerRef.current);
+      stopVoiceRef.current(true);
     };
-  }, [stopVoice]);
+  }, []);
+
+  // Live matchmaking elapsed timer & rotating radar status copy
+  useEffect(() => {
+    if (!searching) {
+      setSearchSec(0);
+      setSearchStage(0);
+      return;
+    }
+    const secId = window.setInterval(() => setSearchSec((s) => s + 1), 1000);
+    const stageId = window.setInterval(() => setSearchStage((st) => (st + 1) % 3), 1600);
+    return () => {
+      window.clearInterval(secId);
+      window.clearInterval(stageId);
+    };
+  }, [searching]);
 
   // Sync deafened state to remote audio tags
   useEffect(() => {
@@ -386,9 +448,10 @@ export function SpyOnlineApp({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
       localStreamRef.current = stream;
+      voiceActiveRef.current = true;
       setVoiceActive(true);
       setMicMuted(false);
-      onVoiceStatusChange?.(true, room?.code);
+      onVoiceStatusChangeRef.current?.(true, room?.code);
       send({ type: 'spy:voice_join', isMuted: false });
 
       // Live speaking detection via Web Audio AnalyserNode
@@ -451,6 +514,45 @@ export function SpyOnlineApp({
     });
   };
 
+  const startRandomMatch = () => {
+    if (status !== 'open' || searchingRef.current) return;
+    setError(null);
+    playTap();
+    triggerHaptic('light');
+    searchingRef.current = true;
+    setSearching(true);
+    setMatchFound(false);
+    setSearchSec(0);
+    setSearchStage(0);
+    pendingRoomRef.current = null;
+    if (matchTimerRef.current !== null) window.clearTimeout(matchTimerRef.current);
+    // Keep radar active briefly so the matchmaking search feels intentional & smooth
+    matchTimerRef.current = window.setTimeout(() => {
+      send({
+        type: 'spy:random_match',
+        name: playerName.trim() || 'بازیکن',
+        pack: newPack,
+        durationSec: newDuration,
+        spyCount: newSpyCount,
+      });
+    }, 950);
+  };
+
+  const cancelRandomMatch = () => {
+    if (matchTimerRef.current !== null) {
+      window.clearTimeout(matchTimerRef.current);
+      matchTimerRef.current = null;
+    }
+    const hadPending = Boolean(pendingRoomRef.current);
+    pendingRoomRef.current = null;
+    searchingRef.current = false;
+    setSearching(false);
+    setMatchFound(false);
+    if (hadPending) {
+      send({ type: 'spy:leave' });
+    }
+  };
+
   const joinByCode = (code: string) => {
     if (!code.trim()) {
       setError('لطفاً کد اتاق را وارد کنید.');
@@ -508,37 +610,141 @@ export function SpyOnlineApp({
   }, [room?.result]);
 
   // ---------------------------------------------------------------------------
-  // VIEW 1: Lobby Browser / Create / Join
+  // VIEW 1: Redesigned Tactical Hub (Random Matchmaking Primary + Code Section)
   // ---------------------------------------------------------------------------
+  const SEARCH_MESSAGES = [
+    'در حال اسکن اتاق‌های فعال...',
+    'در حال جستجوی حریف و بررسی پینگ...',
+    'در حال آماده‌سازی کانال امن عملیات...',
+  ];
+
   if (!room) {
     return (
-      <div className="min-h-full bg-slate-950 text-white p-4 sm:p-6">
-        <div className="max-w-5xl mx-auto space-y-6">
-          {/* Key-art banner */}
-          <div className="relative rounded-3xl overflow-hidden border border-amber-400/20 min-h-[200px] sm:min-h-[230px] flex items-end">
+      <div className="min-h-full bg-[radial-gradient(ellipse_at_top,_rgba(245,158,11,0.12),_transparent_52%),#05070e] text-white p-4 sm:p-6">
+        {/* Radar Matchmaking Overlay (outside transformed container so fixed centers cleanly) */}
+        {searching && (
+          <div className="fixed inset-0 z-50 bg-slate-950/92 flex items-center justify-center p-4 animate-os-backdrop-in">
+              <div className="w-full max-w-sm rounded-[32px] bg-[#0c111c]/95 border border-amber-400/25 p-7 sm:p-8 flex flex-col items-center text-center gap-5 shadow-[0_28px_90px_rgba(0,0,0,0.65)] animate-calm-fade">
+                {/* Animated Concentric Radar */}
+                <div className="relative w-36 h-36 flex items-center justify-center">
+                  <span
+                    className={`absolute inset-0 rounded-full border ${
+                      matchFound ? 'border-emerald-400/60' : 'border-amber-400/35 animate-speaking-ring'
+                    }`}
+                  />
+                  <span
+                    className={`absolute inset-4 rounded-full border ${
+                      matchFound ? 'border-emerald-400/45' : 'border-amber-400/25'
+                    }`}
+                  />
+                  <span
+                    className={`absolute inset-8 rounded-full border ${
+                      matchFound ? 'border-emerald-400/40' : 'border-amber-400/20'
+                    }`}
+                  />
+                  {!matchFound && (
+                    <svg
+                      viewBox="0 0 120 120"
+                      className="absolute inset-0 w-full h-full animate-spin"
+                      style={{ animationDuration: '2.8s' }}
+                    >
+                      <defs>
+                        <linearGradient id="radarSweep" x1="0%" y1="0%" x2="100%" y2="0%">
+                          <stop offset="0%" stopColor="rgba(251,191,36,0)" />
+                          <stop offset="100%" stopColor="rgba(251,191,36,0.45)" />
+                        </linearGradient>
+                      </defs>
+                      <path d="M60,60 L60,4 A56,56 0 0,1 106,29 Z" fill="url(#radarSweep)" />
+                    </svg>
+                  )}
+                  <div
+                    className={`relative z-10 w-14 h-14 rounded-2xl flex items-center justify-center shadow-lg transition-all duration-300 ${
+                      matchFound
+                        ? 'bg-emerald-500 text-slate-950 scale-110'
+                        : 'bg-gradient-to-br from-amber-400 to-orange-500 text-slate-950'
+                    }`}
+                  >
+                    {matchFound ? <Check className="w-7 h-7 stroke-[2.8]" /> : <Radar className="w-7 h-7" />}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <h3 className={`text-lg font-black ${matchFound ? 'text-emerald-300' : 'text-white'}`}>
+                    {matchFound ? 'اتاق عملیات پیدا شد!' : 'در حال پیدا کردن حریف'}
+                  </h3>
+                  <p className="text-xs text-white/60 leading-relaxed min-h-[1.25rem]">
+                    {matchFound ? 'در حال ورود به لابی امن...' : SEARCH_MESSAGES[searchStage]}
+                  </p>
+                </div>
+
+                {!matchFound && (
+                  <>
+                    <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-white/[0.06] border border-white/10 text-xs font-mono-num text-amber-300">
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>{formatTimer(searchSec)}</span>
+                    </div>
+                    <button
+                      onClick={cancelRandomMatch}
+                      className="w-full py-2.5 rounded-2xl bg-white/[0.08] hover:bg-rose-500/20 hover:text-rose-200 border border-white/10 text-xs font-bold transition-all active:scale-[0.98]"
+                    >
+                      لغو جستجو
+                    </button>
+                  </>
+                )}
+              </div>
+          </div>
+        )}
+
+        <div className="max-w-5xl mx-auto space-y-5 animate-calm-fade">
+          {/* Compact Key-Art Header + Mode Switcher */}
+          <div className="relative rounded-[28px] overflow-hidden border border-amber-400/20 min-h-[170px] sm:min-h-[195px] flex items-end">
             <img
               src={GENERATED_ASSETS.spyKeyArt}
               alt="جاسوس آنلاین"
               referrerPolicy="no-referrer"
               className="absolute inset-0 w-full h-full object-cover"
             />
-            <div className="absolute inset-0 bg-gradient-to-l from-slate-950/95 via-slate-950/70 to-transparent" />
-            <div className="relative p-5 sm:p-7 max-w-xl space-y-2">
-              <div className="flex items-center gap-2 text-xs text-amber-300 font-medium">
-                <ShieldAlert className="w-4 h-4" />
-                <span>اتاق‌های آنلاین زنده</span>
-                <span aria-hidden="true">·</span>
-                <span>چت متنی و ویس WebRTC</span>
+            <div className="absolute inset-0 bg-gradient-to-l from-slate-950/95 via-slate-950/70 to-slate-950/25" />
+            <div className="relative w-full p-5 sm:p-7 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+              <div className="max-w-lg space-y-1.5">
+                <div className="inline-flex items-center gap-2 text-[11px] text-amber-300 font-semibold bg-slate-950/65 backdrop-blur-md border border-amber-300/30 px-3 py-1 rounded-full">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                  <span>{status === 'open' ? 'سرور آنلاین · ویس و چت زنده' : 'در حال اتصال...'}</span>
+                </div>
+                <h2 className="text-2xl sm:text-3xl font-black tracking-tight drop-shadow-sm">جاسوس آنلاین</h2>
+                <p className="text-xs text-white/75 leading-relaxed">
+                  همه مکان را می‌دانند جز جاسوس — با بازی تصادفی سریع وارد میدان شوید یا با کد دوستانتان بازی کنید.
+                </p>
               </div>
-              <h2 className="text-2xl sm:text-3xl font-extrabold">بازی جاسوس آنلاین</h2>
-              <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
-                همه بازیکنان یک مکان مخفی می‌دانند جز جاسوس. با پرسش‌های هوشمندانه، چت زنده و گفت‌وگوی صوتی جاسوس را پیدا کنید.
-              </p>
+              <div className="inline-flex p-1 rounded-full bg-slate-950/80 backdrop-blur-md border border-white/15 shrink-0 self-start sm:self-end">
+                <button
+                  onClick={() => setMenuTab('random')}
+                  className={`px-4 py-2 rounded-full text-xs font-bold inline-flex items-center gap-1.5 transition-all whitespace-nowrap ${
+                    menuTab === 'random'
+                      ? 'bg-gradient-to-l from-amber-400 to-orange-400 text-slate-950 shadow-sm'
+                      : 'text-white/70 hover:text-white'
+                  }`}
+                >
+                  <Shuffle className="w-3.5 h-3.5" />
+                  <span>بازی تصادفی</span>
+                </button>
+                <button
+                  onClick={() => setMenuTab('code')}
+                  className={`px-4 py-2 rounded-full text-xs font-bold inline-flex items-center gap-1.5 transition-all whitespace-nowrap ${
+                    menuTab === 'code'
+                      ? 'bg-white text-slate-950 shadow-sm'
+                      : 'text-white/70 hover:text-white'
+                  }`}
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>کد و اتاق خصوصی</span>
+                </button>
+              </div>
             </div>
           </div>
 
           {error && (
-            <div className="rounded-2xl bg-rose-500/15 border border-rose-500/30 px-4 py-3 text-sm text-rose-200 flex items-center justify-between">
+            <div className="rounded-2xl bg-rose-500/15 border border-rose-500/30 px-4 py-3 text-xs sm:text-sm text-rose-200 flex items-center justify-between animate-calm-fade">
               <span>{error}</span>
               <button onClick={() => setError(null)} aria-label="بستن خطا">
                 <X className="w-4 h-4" />
@@ -546,159 +752,276 @@ export function SpyOnlineApp({
             </div>
           )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            {/* Create Room Panel */}
-            <section className="lg:col-span-5 rounded-3xl bg-slate-900 border border-white/10 p-5 space-y-4">
-              <h3 className="text-lg font-bold flex items-center gap-2">
-                <Plus className="w-5 h-5 text-amber-400" />
-                <span>ساخت اتاق جدید</span>
-              </h3>
+          {/* TAB 1: RANDOM MATCHMAKING (Primary) */}
+          {menuTab === 'random' ? (
+            <div className="space-y-4 animate-calm-fade">
+              <section className="rounded-[30px] bg-[#0c111c]/90 border border-amber-400/20 p-6 sm:p-8 shadow-[0_24px_70px_rgba(0,0,0,0.45)] space-y-6">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+                  <div className="space-y-2 max-w-md">
+                    <div className="text-[10px] font-mono-num tracking-widest text-amber-300/80 uppercase">
+                      QUICK MATCH · RADAR
+                    </div>
+                    <h3 className="text-xl sm:text-2xl font-black tracking-tight">
+                      شروع سریع با بازیکنان آنلاین
+                    </h3>
+                    <p className="text-xs sm:text-sm text-white/60 leading-relaxed">
+                      به‌صورت خودکار بهترین اتاق عمومی در حال انتظار را پیدا می‌کنیم یا یک اتاق آماده برای شما باز می‌شود.
+                    </p>
+                  </div>
 
-              <div className="space-y-3">
-                <div>
-                  <label className="text-xs text-slate-400 block mb-1">نام نمایشی شما</label>
-                  <input
-                    value={playerName}
-                    onChange={(e) => {
-                      onChangePlayerName(e.target.value);
-                      send({ type: 'profile:update', name: e.target.value });
-                    }}
-                    maxLength={24}
-                    placeholder="مثلاً علی رضایی"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-800 border border-white/10 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400/40"
-                  />
+                  <div className="flex flex-col gap-3 w-full lg:w-[340px] shrink-0">
+                    <div>
+                      <label className="text-[11px] text-white/55 block mb-1">نام مستعار شما</label>
+                      <input
+                        value={playerName}
+                        onChange={(e) => {
+                          onChangePlayerName(e.target.value);
+                          send({ type: 'profile:update', name: e.target.value });
+                        }}
+                        maxLength={24}
+                        placeholder="مثلاً علی"
+                        className="w-full px-4 py-3 rounded-2xl bg-white/[0.05] border border-white/12 text-sm font-medium focus:outline-none focus:border-amber-400/55 transition-colors"
+                      />
+                    </div>
+                    <button
+                      onClick={startRandomMatch}
+                      disabled={status !== 'open'}
+                      className="w-full py-3.5 rounded-2xl bg-gradient-to-l from-amber-300 via-amber-400 to-orange-400 hover:brightness-105 disabled:opacity-50 text-slate-950 font-black text-sm inline-flex items-center justify-center gap-2 transition-all active:scale-[0.985] shadow-[0_14px_34px_rgba(245,158,11,0.32)]"
+                    >
+                      <Radar className="w-5 h-5" />
+                      <span>پیدا کردن حریف (بازی تصادفی)</span>
+                    </button>
+                  </div>
                 </div>
 
-                <div>
-                  <label className="text-xs text-slate-400 block mb-1">نام اتاق (اختیاری)</label>
-                  <input
-                    value={newRoomTitle}
-                    onChange={(e) => setNewRoomTitle(e.target.value)}
-                    maxLength={30}
-                    placeholder="مثلاً دورهمی شبانه"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-800 border border-white/10 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400/40"
-                  />
-                </div>
-
-                <div>
-                  <label className="text-xs text-slate-400 block mb-1">بسته مکان‌ها</label>
-                  <select
-                    value={newPack}
-                    onChange={(e) => setNewPack(e.target.value as typeof newPack)}
-                    className="w-full px-3 py-2.5 rounded-xl bg-slate-800 border border-white/10 text-sm focus:outline-none"
-                  >
+                {/* Quick Pack Selector Pills */}
+                <div className="pt-4 border-t border-white/10 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-white/65 font-semibold">بسته مکان‌های موردعلاقه</span>
+                    <span className="text-[11px] font-num text-amber-200/80">
+                      {rooms.length} اتاق عمومی در حال اجرا
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
                     {SPY_PACKS.map((p) => (
-                      <option key={p.id} value={p.id}>
+                      <button
+                        key={p.id}
+                        onClick={() => {
+                          playTap();
+                          setNewPack(p.id);
+                        }}
+                        className={`px-4 py-2 rounded-full text-xs font-bold whitespace-nowrap shrink-0 border transition-all ${
+                          newPack === p.id
+                            ? 'bg-amber-400/20 text-amber-200 border-amber-300/45'
+                            : 'bg-white/[0.04] text-white/65 border-white/10 hover:bg-white/[0.09]'
+                        }`}
+                      >
                         {p.label}
-                      </option>
+                      </button>
                     ))}
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="text-xs text-slate-400 block mb-1">تعداد جاسوس</label>
-                    <select
-                      value={newSpyCount}
-                      onChange={(e) => setNewSpyCount(Number(e.target.value))}
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800 border border-white/10 text-sm"
-                    >
-                      <option value={1}>۱ جاسوس</option>
-                      <option value={2}>۲ جاسوس</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="text-xs text-slate-400 block mb-1">زمان دور</label>
-                    <select
-                      value={newDuration}
-                      onChange={(e) => setNewDuration(Number(e.target.value))}
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-800 border border-white/10 text-sm"
-                    >
-                      <option value={180}>۳ دقیقه</option>
-                      <option value={300}>۵ دقیقه</option>
-                      <option value={480}>۸ دقیقه</option>
-                    </select>
                   </div>
                 </div>
+              </section>
 
+              {/* Quick Switch Strip to Code Mode & Open Rooms */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <button
-                  onClick={createRoom}
-                  disabled={status !== 'open'}
-                  className="w-full py-3 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 font-bold text-sm transition-colors"
+                  onClick={() => setMenuTab('code')}
+                  className="rounded-[24px] bg-white/[0.04] hover:bg-white/[0.07] border border-white/10 p-4 sm:p-5 text-right flex items-center justify-between gap-3 transition-all group"
                 >
-                  ساخت و ورود به اتاق
+                  <div className="space-y-1">
+                    <div className="text-sm font-bold flex items-center gap-2">
+                      <KeyRound className="w-4 h-4 text-amber-300" />
+                      <span>ورود با کد یا ساخت اتاق دوستانه</span>
+                    </div>
+                    <p className="text-[11px] text-white/55">
+                      اگر کد دعوت دارید یا می‌خواهید با دوستانتان خصوصی بازی کنید.
+                    </p>
+                  </div>
+                  <span className="text-xs font-bold text-amber-300 shrink-0 group-hover:-translate-x-0.5 transition-transform">
+                    باز کردن ←
+                  </span>
                 </button>
-              </div>
-            </section>
 
-            {/* Join by Code & Active Rooms */}
-            <section className="lg:col-span-7 space-y-4">
-              <div className="rounded-3xl bg-slate-900 border border-white/10 p-5 space-y-3">
-                <h3 className="text-base font-bold">ورود با کد اتاق</h3>
-                <div className="flex items-center gap-2">
-                  <input
-                    value={joinCode}
-                    onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                    maxLength={6}
-                    dir="ltr"
-                    placeholder="ABCD"
-                    className="flex-1 px-4 py-2.5 rounded-xl bg-slate-800 border border-white/10 text-base font-mono-num uppercase tracking-widest focus:outline-none focus:ring-2 focus:ring-amber-400/40"
-                  />
-                  <button
-                    onClick={() => joinByCode(joinCode)}
-                    className="px-5 py-2.5 rounded-xl bg-white text-slate-950 font-bold text-sm shrink-0 hover:bg-slate-200 transition-colors"
-                  >
-                    ورود به اتاق
-                  </button>
-                </div>
-              </div>
-
-              <div className="rounded-3xl bg-slate-900 border border-white/10 p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-base font-bold flex items-center gap-2">
-                    <Users className="w-4 h-4 text-sky-400" />
-                    <span>اتاق‌های فعال ({rooms.length})</span>
-                  </h3>
+                <div className="rounded-[24px] bg-white/[0.04] border border-white/10 p-4 sm:p-5 flex items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="text-sm font-bold flex items-center gap-2">
+                      <Users className="w-4 h-4 text-sky-300" />
+                      <span>لابی‌های فعال اکنون</span>
+                    </div>
+                    <p className="text-[11px] text-white/55 font-num">
+                      {rooms.length === 0
+                        ? 'فعلاً اتاقی باز نیست — با بازی تصادفی اولین نفر باشید!'
+                        : `${rooms.length} اتاق فعال با ${rooms.reduce((s, r) => s + r.playerCount, 0)} بازیکن آنلاین`}
+                    </p>
+                  </div>
                   <button
                     onClick={() => send({ type: 'spy:list_rooms' })}
                     aria-label="بروزرسانی اتاق‌ها"
-                    className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700"
+                    className="p-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] transition-colors shrink-0"
                   >
                     <RefreshCw className="w-4 h-4" />
                   </button>
                 </div>
-
-                {rooms.length === 0 ? (
-                  <div className="py-10 text-center text-sm text-slate-400">
-                    هنوز اتاق فعالی ساخته نشده است. اولین اتاق را بسازید و لینک دعوت را برای دوستانتان در ایتا بفرستید!
-                  </div>
-                ) : (
-                  <div className="divide-y divide-white/10">
-                    {rooms.map((r) => (
-                      <div key={r.code} className="py-3 flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="font-semibold text-sm flex items-center gap-2">
-                            <span className="truncate">{r.title}</span>
-                            <span className="font-mono-num text-xs text-amber-300">{r.code}</span>
-                          </div>
-                          <div className="text-xs text-slate-400 mt-0.5">
-                            {r.playerCount} بازیکن · {r.voiceCount} در ویس ·{' '}
-                            {r.phase === 'lobby' ? 'در لابی' : r.phase === 'ended' ? 'پایان دور' : 'در حال بازی'}
-                          </div>
-                        </div>
-                        <button
-                          onClick={() => joinByCode(r.code)}
-                          className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold shrink-0"
-                        >
-                          پیوستن
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
               </div>
-            </section>
-          </div>
+            </div>
+          ) : (
+            /* TAB 2: DEDICATED CODE & PRIVATE ROOM SECTION */
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start animate-calm-fade">
+              {/* Create Private Room */}
+              <section className="lg:col-span-5 rounded-[28px] bg-[#0c111c]/95 border border-amber-400/20 p-5 sm:p-6 space-y-4 shadow-[0_18px_50px_rgba(0,0,0,0.42)]">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base sm:text-lg font-bold flex items-center gap-2">
+                    <Plus className="w-5 h-5 text-amber-400" />
+                    <span>ساخت اتاق اختصاصی</span>
+                  </h3>
+                  <span className="text-[10px] font-mono-num text-amber-300/70">PRIVATE</span>
+                </div>
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="text-xs text-white/50 block mb-1">نام مستعار مامور</label>
+                    <input
+                      value={playerName}
+                      onChange={(e) => {
+                        onChangePlayerName(e.target.value);
+                        send({ type: 'profile:update', name: e.target.value });
+                      }}
+                      maxLength={24}
+                      placeholder="مثلاً علی رضایی"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.04] border border-white/10 text-sm focus:outline-none focus:border-amber-400/50 transition-colors"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs text-white/50 block mb-1">عنوان اتاق (اختیاری)</label>
+                    <input
+                      value={newRoomTitle}
+                      onChange={(e) => setNewRoomTitle(e.target.value)}
+                      maxLength={30}
+                      placeholder="مثلاً دورهمی دوستان"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.04] border border-white/10 text-sm focus:outline-none focus:border-amber-400/50 transition-colors"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs text-white/50 block mb-1">بسته مکان‌ها</label>
+                    <select
+                      value={newPack}
+                      onChange={(e) => setNewPack(e.target.value as typeof newPack)}
+                      className="w-full px-3 py-2.5 rounded-xl bg-[#141a26] border border-white/10 text-sm focus:outline-none focus:border-amber-400/50"
+                    >
+                      {SPY_PACKS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-xs text-white/50 block mb-1">تعداد جاسوس</label>
+                      <select
+                        value={newSpyCount}
+                        onChange={(e) => setNewSpyCount(Number(e.target.value))}
+                        className="w-full px-3 py-2.5 rounded-xl bg-[#141a26] border border-white/10 text-sm"
+                      >
+                        <option value={1}>۱ جاسوس</option>
+                        <option value={2}>۲ جاسوس</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-xs text-white/50 block mb-1">مهلت دور</label>
+                      <select
+                        value={newDuration}
+                        onChange={(e) => setNewDuration(Number(e.target.value))}
+                        className="w-full px-3 py-2.5 rounded-xl bg-[#141a26] border border-white/10 text-sm"
+                      >
+                        <option value={180}>۳ دقیقه</option>
+                        <option value={300}>۵ دقیقه</option>
+                        <option value={480}>۸ دقیقه</option>
+                      </select>
+                    </div>
+                  </div>
+                  <button
+                    onClick={createRoom}
+                    disabled={status !== 'open'}
+                    className="w-full py-3 rounded-2xl bg-gradient-to-l from-amber-400 to-orange-400 hover:brightness-105 disabled:opacity-50 text-slate-950 font-extrabold text-sm transition-all active:scale-[0.985]"
+                  >
+                    ساخت اتاق و دریافت کد
+                  </button>
+                </div>
+              </section>
+
+              {/* Join by Invite Code + Room List */}
+              <section className="lg:col-span-7 space-y-4">
+                <div className="rounded-[26px] bg-white/[0.045] border border-white/10 p-5 space-y-3">
+                  <h3 className="text-base font-bold flex items-center gap-2">
+                    <KeyRound className="w-4 h-4 text-amber-300" />
+                    <span>ورود با کد اتاق</span>
+                  </h3>
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                    <input
+                      value={joinCode}
+                      onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                      maxLength={6}
+                      dir="ltr"
+                      placeholder="ABCD"
+                      className="flex-1 px-4 py-2.5 rounded-xl bg-slate-950/70 border border-white/12 text-base font-mono-num text-center uppercase tracking-[0.3em] focus:outline-none focus:border-amber-400/50"
+                    />
+                    <button
+                      onClick={() => joinByCode(joinCode)}
+                      className="px-6 py-2.5 rounded-xl bg-white text-slate-950 font-bold text-sm shrink-0 hover:bg-slate-200 transition-colors"
+                    >
+                      ورود به اتاق
+                    </button>
+                  </div>
+                </div>
+
+                <div className="rounded-[26px] bg-white/[0.045] border border-white/10 p-5 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-base font-bold flex items-center gap-2">
+                      <Users className="w-4 h-4 text-sky-400" />
+                      <span>اتاق‌های فعال ({rooms.length})</span>
+                    </h3>
+                    <button
+                      onClick={() => send({ type: 'spy:list_rooms' })}
+                      aria-label="بروزرسانی اتاق‌ها"
+                      className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12]"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                    </button>
+                  </div>
+                  {rooms.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-white/50">
+                      هنوز اتاقی ساخته نشده. یک اتاق بسازید یا از تب بازی تصادفی استفاده کنید.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-white/10">
+                      {rooms.map((r) => (
+                        <div key={r.code} className="py-3 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-sm flex items-center gap-2">
+                              <span className="truncate">{r.title}</span>
+                              <span className="font-mono-num text-xs text-amber-300">{r.code}</span>
+                            </div>
+                            <div className="text-xs text-white/50 mt-0.5 font-num">
+                              {r.playerCount} بازیکن · {r.voiceCount} در ویس ·{' '}
+                              {r.phase === 'lobby' ? 'در لابی' : r.phase === 'ended' ? 'پایان دور' : 'در حال بازی'}
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => joinByCode(r.code)}
+                            className="px-4 py-2 rounded-xl bg-amber-400/20 hover:bg-amber-400/30 text-amber-200 border border-amber-300/30 text-xs font-bold shrink-0"
+                          >
+                            پیوستن
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -931,23 +1254,40 @@ export function SpyOnlineApp({
             </button>
           )}
 
-          {/* Phase Action Buttons */}
+          {/* Redesigned Tactical Waiting Lobby Card */}
           {room.phase === 'lobby' && (
-            <div className="rounded-3xl bg-slate-900 border border-white/10 p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-                <span className="font-semibold">تنظیمات بازی</span>
-                <span className="text-xs text-slate-400">
-                  {SPY_PACKS.find((p) => p.id === room.pack)?.label} · {room.spyCount} جاسوس ·{' '}
-                  {Math.round(room.durationSec / 60)} دقیقه
-                </span>
+            <div className="rounded-[28px] bg-[radial-gradient(ellipse_at_top_right,_rgba(245,158,11,0.14),_transparent_55%),#0c111c] border border-amber-400/20 p-5 sm:p-6 space-y-5 shadow-[0_18px_48px_rgba(0,0,0,0.4)] animate-calm-fade">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-amber-400/15 border border-amber-300/30 flex items-center justify-center text-amber-300 shrink-0">
+                    <Radar className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="text-[11px] font-bold text-amber-300 inline-flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                      <span>لابی آماده عملیات</span>
+                    </div>
+                    <div className="text-xs text-white/60 font-num mt-0.5">
+                      ظرفیت: {room.players.length}/۱۲ بازیکن · {SPY_PACKS.find((p) => p.id === room.pack)?.label}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  onClick={copyInviteLink}
+                  className="px-3.5 py-2 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-white/15 text-xs font-bold inline-flex items-center gap-1.5 font-mono-num"
+                >
+                  {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-amber-300" />}
+                  <span>کد: {room.code}</span>
+                </button>
               </div>
+
               {isHost ? (
                 <>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <select
                       value={room.pack}
                       onChange={(e) => send({ type: 'spy:update_settings', pack: e.target.value })}
-                      className="px-2.5 py-2 rounded-xl bg-slate-800 text-xs"
+                      className="px-3 py-2.5 rounded-xl bg-slate-950/75 border border-white/10 text-xs focus:outline-none focus:border-amber-400/45"
                     >
                       {SPY_PACKS.map((p) => (
                         <option key={p.id} value={p.id}>{p.label}</option>
@@ -956,7 +1296,7 @@ export function SpyOnlineApp({
                     <select
                       value={room.spyCount}
                       onChange={(e) => send({ type: 'spy:update_settings', spyCount: Number(e.target.value) })}
-                      className="px-2.5 py-2 rounded-xl bg-slate-800 text-xs"
+                      className="px-3 py-2.5 rounded-xl bg-slate-950/75 border border-white/10 text-xs focus:outline-none focus:border-amber-400/45"
                     >
                       <option value={1}>۱ جاسوس</option>
                       <option value={2}>۲ جاسوس</option>
@@ -964,7 +1304,7 @@ export function SpyOnlineApp({
                     <select
                       value={room.durationSec}
                       onChange={(e) => send({ type: 'spy:update_settings', durationSec: Number(e.target.value) })}
-                      className="px-2.5 py-2 rounded-xl bg-slate-800 text-xs"
+                      className="px-3 py-2.5 rounded-xl bg-slate-950/75 border border-white/10 text-xs focus:outline-none focus:border-amber-400/45"
                     >
                       <option value={180}>۳ دقیقه</option>
                       <option value={300}>۵ دقیقه</option>
@@ -974,18 +1314,21 @@ export function SpyOnlineApp({
                   <button
                     onClick={() => send({ type: 'spy:start' })}
                     disabled={room.players.length < 2}
-                    className="w-full py-3 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-45 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2"
+                    className="w-full py-3.5 rounded-2xl bg-gradient-to-l from-amber-300 via-amber-400 to-orange-400 hover:brightness-105 disabled:opacity-45 text-slate-950 font-black text-sm inline-flex items-center justify-center gap-2 transition-all active:scale-[0.985] shadow-[0_10px_28px_rgba(245,158,11,0.28)]"
                   >
                     <Play className="w-4 h-4 fill-current" />
                     <span>
                       {room.players.length < 2
-                        ? 'منتظر پیوستن حداقل یک بازیکن دیگر...'
-                        : `شروع بازی با ${room.players.length} بازیکن`}
+                        ? 'در انتظار پیوستن حداقل یک بازیکن دیگر...'
+                        : `شروع عملیات با ${room.players.length} بازیکن`}
                     </span>
                   </button>
                 </>
               ) : (
-                <div className="text-xs text-slate-400">در انتظار شروع بازی توسط میزبان اتاق...</div>
+                <div className="rounded-2xl bg-white/[0.04] border border-white/10 px-4 py-3 text-xs text-white/70 flex items-center gap-2.5">
+                  <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                  <span>در انتظار شروع بازی توسط میزبان اتاق...</span>
+                </div>
               )}
               {error && <div className="text-xs text-rose-400">{error}</div>}
             </div>

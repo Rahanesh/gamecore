@@ -3,19 +3,23 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
+  Check,
   ChevronRight,
   CloudSun,
   Megaphone,
   Moon,
   Pause,
   Play,
+  RotateCcw,
   Search,
+  Settings,
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
@@ -54,6 +58,11 @@ const APP_LOADERS = {
   xo: () => import('./components/games/GameXO'),
   breakout: () => import('./components/games/GameBreakout'),
   puzzle2048: () => import('./components/games/Game2048'),
+  quiz: () => import('./components/games/QuizApp'),
+  dating: () => import('./components/apps/DatingApp'),
+  aichat: () => import('./components/apps/AiChatApp'),
+  negareno: () => import('./components/games/NegarenoGamesApp'),
+  camera: () => import('./components/apps/CameraApp'),
 } as const;
 
 const WeatherApp = lazy(() => APP_LOADERS.weather().then((m) => ({ default: m.WeatherApp })));
@@ -72,6 +81,11 @@ const GameTower = lazy(() => APP_LOADERS.tower().then((m) => ({ default: m.GameT
 const GameXO = lazy(() => APP_LOADERS.xo().then((m) => ({ default: m.GameXO })));
 const GameBreakout = lazy(() => APP_LOADERS.breakout().then((m) => ({ default: m.GameBreakout })));
 const Game2048 = lazy(() => APP_LOADERS.puzzle2048().then((m) => ({ default: m.Game2048 })));
+const QuizApp = lazy(() => APP_LOADERS.quiz().then((m) => ({ default: m.QuizApp })));
+const DatingApp = lazy(() => APP_LOADERS.dating().then((m) => ({ default: m.DatingApp })));
+const AiChatApp = lazy(() => APP_LOADERS.aichat().then((m) => ({ default: m.AiChatApp })));
+const NegarenoGamesApp = lazy(() => APP_LOADERS.negareno().then((m) => ({ default: m.NegarenoGamesApp })));
+const CameraApp = lazy(() => APP_LOADERS.camera().then((m) => ({ default: m.CameraApp })));
 
 const preloadedApps = new Set<AppId>();
 function preloadAppChunk(id: AppId): void {
@@ -90,7 +104,44 @@ const DATE_FMT = new Intl.DateTimeFormat('fa-IR', {
 });
 const FA_NUM_FMT = new Intl.NumberFormat('fa-IR');
 
-const DOCK_IDS: AppId[] = ['games', 'spy', 'music', 'anime', 'settings'];
+const DEFAULT_DOCK_IDS: AppId[] = ['games', 'spy', 'camera', 'aichat', 'music'];
+const DEFAULT_HOME_IDS: AppId[] = [
+  'negareno',
+  'games',
+  'spy',
+  'camera',
+  'aichat',
+  'dating',
+  'music',
+  'anime',
+  'weather',
+  'clock',
+  'notes',
+  'settings',
+];
+const HOME_ORDER_KEY = 'eitaaos_home_order_v2';
+const DOCK_ORDER_KEY = 'eitaaos_dock_order_v2';
+const VALID_APP_IDS = new Set<AppId>(OS_APPS.map((a) => a.id));
+
+function readStoredAppOrder(key: string, fallback: AppId[]): AppId[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return fallback;
+    const seen = new Set<AppId>();
+    const clean: AppId[] = [];
+    for (const item of parsed) {
+      if (typeof item === 'string' && VALID_APP_IDS.has(item as AppId) && !seen.has(item as AppId)) {
+        seen.add(item as AppId);
+        clean.push(item as AppId);
+      }
+    }
+    return clean.length > 0 ? clean : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 const INITIAL_SITE_CONFIG: SiteConfig = {
   version: 1,
@@ -123,7 +174,35 @@ export default function App() {
   }>({ inEitaa: false, user: null, platform: 'web', version: '—' });
 
   const [activeApp, setActiveApp] = useState<AppId | null>(null);
+  const [windowClosing, setWindowClosing] = useState(false);
+  const [windowContentReady, setWindowContentReady] = useState(false);
+  const windowElRef = useRef<HTMLDivElement | null>(null);
+  const backdropElRef = useRef<HTMLDivElement | null>(null);
+  const windowAnimRef = useRef<Animation | null>(null);
+  const backdropAnimRef = useRef<Animation | null>(null);
+  const openStartRafRef = useRef<number | null>(null);
+  const contentReadyTimerRef = useRef<number | null>(null);
+  const windowOriginRef = useRef<{ dx: string; dy: string; s: number }>({
+    dx: '0px',
+    dy: '18px',
+    s: 0.16,
+  });
+  const closingRef = useRef(false);
+  const closeTimerRef = useRef<number | null>(null);
   const [deepRoomCode, setDeepRoomCode] = useState<string | undefined>(undefined);
+
+  // Customizable Home & Dock order + iOS jiggle Edit Mode
+  const [homeOrder, setHomeOrder] = useState<AppId[]>(() => {
+    const saved = readStoredAppOrder(HOME_ORDER_KEY, DEFAULT_HOME_IDS);
+    return saved.includes('settings') ? saved : [...saved, 'settings'];
+  });
+  const [dockOrder, setDockOrder] = useState<AppId[]>(() =>
+    readStoredAppOrder(DOCK_ORDER_KEY, DEFAULT_DOCK_IDS).slice(0, 5)
+  );
+  const [editMode, setEditMode] = useState(false);
+  const [draggingId, setDraggingId] = useState<AppId | null>(null);
+  const [dropTargetId, setDropTargetId] = useState<AppId | null>(null);
+  const draggingIdRef = useRef<AppId | null>(null);
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     try {
@@ -331,10 +410,22 @@ export default function App() {
     } catch {}
   }, [playerName]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(HOME_ORDER_KEY, JSON.stringify(homeOrder));
+    } catch {}
+  }, [homeOrder]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DOCK_ORDER_KEY, JSON.stringify(dockOrder));
+    } catch {}
+  }, [dockOrder]);
+
   // Eitaa BackButton integration
   useEffect(() => {
     return syncEitaaBackButton(activeApp !== null, () => {
-      setActiveApp(null);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
   }, [activeApp]);
 
@@ -522,12 +613,247 @@ export default function App() {
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+      if (openStartRafRef.current !== null) cancelAnimationFrame(openStartRafRef.current);
+      if (contentReadyTimerRef.current !== null) window.clearTimeout(contentReadyTimerRef.current);
+      windowAnimRef.current?.cancel();
+      backdropAnimRef.current?.cancel();
     };
   }, []);
 
-  const openApp = useCallback((id: AppId) => {
+  // Quietly preload home app chunks on idle so opening never stalls on a Suspense spinner
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      DEFAULT_HOME_IDS.forEach((id, i) => {
+        window.setTimeout(() => preloadAppChunk(id), i * 160);
+      });
+    }, 900);
+    return () => window.clearTimeout(t);
+  }, []);
+
+  // Pure GPU compositor iOS-style morph zoom:
+  // 1) Paint lightweight icon-sized shell on frame 0 (zero heavy app body hydration blocking the GPU)
+  // 2) Start WAAPI transform+opacity animation on the next rAF so 0ms is wasted before frame 0 paints
+  // 3) Mount & calmly fade in the actual app body immediately as the zoom completes
+  useLayoutEffect(() => {
+    if (!activeApp) return;
+    const el = windowElRef.current;
+    const backdrop = backdropElRef.current;
+    if (!el) return;
+
+    if (openStartRafRef.current !== null) {
+      cancelAnimationFrame(openStartRafRef.current);
+      openStartRafRef.current = null;
+    }
+    if (contentReadyTimerRef.current !== null) {
+      window.clearTimeout(contentReadyTimerRef.current);
+      contentReadyTimerRef.current = null;
+    }
+    windowAnimRef.current?.cancel();
+    windowAnimRef.current = null;
+    backdropAnimRef.current?.cancel();
+    backdropAnimRef.current = null;
+
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      el.style.transform = '';
+      el.style.opacity = '';
+      if (backdrop) backdrop.style.opacity = '';
+      setWindowContentReady(true);
+      return;
+    }
+
+    const origin = windowOriginRef.current;
+    const startTransform = `translate3d(${origin.dx}, ${origin.dy}, 0) scale(${origin.s})`;
+    el.style.transform = startTransform;
+    el.style.opacity = '0.82';
+    if (backdrop) backdrop.style.opacity = '0';
+
+    let finished = false;
+    const revealContent = () => {
+      if (finished || closingRef.current) return;
+      finished = true;
+      if (contentReadyTimerRef.current !== null) {
+        window.clearTimeout(contentReadyTimerRef.current);
+        contentReadyTimerRef.current = null;
+      }
+      el.style.transform = '';
+      el.style.opacity = '';
+      if (backdrop) backdrop.style.opacity = '';
+      setWindowContentReady(true);
+    };
+
+    openStartRafRef.current = requestAnimationFrame(() => {
+      openStartRafRef.current = null;
+      if (closingRef.current || windowElRef.current !== el) return;
+
+      const winAnim = el.animate(
+        [
+          { transform: startTransform, opacity: 0.82 },
+          { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 },
+        ],
+        {
+          duration: 360,
+          easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+          fill: 'forwards',
+        }
+      );
+      windowAnimRef.current = winAnim;
+      winAnim.onfinish = () => {
+        if (windowAnimRef.current === winAnim) {
+          windowAnimRef.current = null;
+          winAnim.cancel();
+        }
+        revealContent();
+      };
+
+      if (backdrop) {
+        const bgAnim = backdrop.animate([{ opacity: 0 }, { opacity: 1 }], {
+          duration: 280,
+          easing: 'cubic-bezier(0.25, 0.8, 0.25, 1)',
+          fill: 'forwards',
+        });
+        backdropAnimRef.current = bgAnim;
+        bgAnim.onfinish = () => {
+          if (backdropAnimRef.current === bgAnim) {
+            backdropAnimRef.current = null;
+            bgAnim.cancel();
+          }
+        };
+      }
+
+      contentReadyTimerRef.current = window.setTimeout(revealContent, 390);
+    });
+  }, [activeApp]);
+
+  const closeApp = useCallback(() => {
+    if (!activeApp || closingRef.current) return;
+    triggerHaptic('light');
+    closingRef.current = true;
+    setWindowClosing(true);
+
+    if (openStartRafRef.current !== null) {
+      cancelAnimationFrame(openStartRafRef.current);
+      openStartRafRef.current = null;
+    }
+    if (contentReadyTimerRef.current !== null) {
+      window.clearTimeout(contentReadyTimerRef.current);
+      contentReadyTimerRef.current = null;
+    }
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+
+    const finishClose = () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      windowAnimRef.current?.cancel();
+      windowAnimRef.current = null;
+      backdropAnimRef.current?.cancel();
+      backdropAnimRef.current = null;
+      closingRef.current = false;
+      setWindowClosing(false);
+      setWindowContentReady(false);
+      setActiveApp(null);
+    };
+
+    const el = windowElRef.current;
+    const backdrop = backdropElRef.current;
+    if (!el || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      finishClose();
+      return;
+    }
+
+    const curTransform = window.getComputedStyle(el).transform;
+    const curOpacity = parseFloat(window.getComputedStyle(el).opacity || '1');
+    const curBgOpacity = backdrop ? parseFloat(window.getComputedStyle(backdrop).opacity || '1') : 1;
+
+    windowAnimRef.current?.cancel();
+    backdropAnimRef.current?.cancel();
+
+    const origin = windowOriginRef.current;
+    const winAnim = el.animate(
+      [
+        {
+          transform: curTransform && curTransform !== 'none' ? curTransform : 'translate3d(0, 0, 0) scale(1)',
+          opacity: Number.isFinite(curOpacity) ? curOpacity : 1,
+        },
+        {
+          transform: `translate3d(${origin.dx}, ${origin.dy}, 0) scale(${origin.s})`,
+          opacity: 0,
+        },
+      ],
+      {
+        duration: 300,
+        easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
+        fill: 'forwards',
+      }
+    );
+    windowAnimRef.current = winAnim;
+    winAnim.onfinish = finishClose;
+
+    if (backdrop) {
+      const bgAnim = backdrop.animate(
+        [{ opacity: Number.isFinite(curBgOpacity) ? curBgOpacity : 1 }, { opacity: 0 }],
+        {
+          duration: 260,
+          easing: 'ease-out',
+          fill: 'forwards',
+        }
+      );
+      backdropAnimRef.current = bgAnim;
+    }
+
+    closeTimerRef.current = window.setTimeout(finishClose, 340);
+  }, [activeApp]);
+
+  const openApp = useCallback((id: AppId, el?: HTMLElement | null) => {
     preloadAppChunk(id);
     triggerHaptic('light');
+    if (openStartRafRef.current !== null) {
+      cancelAnimationFrame(openStartRafRef.current);
+      openStartRafRef.current = null;
+    }
+    if (contentReadyTimerRef.current !== null) {
+      window.clearTimeout(contentReadyTimerRef.current);
+      contentReadyTimerRef.current = null;
+    }
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    windowAnimRef.current?.cancel();
+    windowAnimRef.current = null;
+    backdropAnimRef.current?.cancel();
+    backdropAnimRef.current = null;
+    closingRef.current = false;
+    setWindowClosing(false);
+    setWindowContentReady(false);
+    setEditMode(false);
+
+    if (el && typeof window !== 'undefined') {
+      const iconEl = el.querySelector('.liquid-icon-ring');
+      const rect = (iconEl ?? el).getBoundingClientRect();
+      const vw = Math.max(1, window.innerWidth);
+      const vh = Math.max(1, window.innerHeight);
+      const pad = vw >= 768 ? 40 : vw >= 640 ? 32 : 0;
+      const winW = Math.min(1152, Math.max(1, vw - pad));
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const dx = cx - vw / 2;
+      const dy = cy - vh / 2;
+      const startScale = Math.max(0.1, Math.min(0.24, (rect.width || 56) / winW));
+      windowOriginRef.current = {
+        dx: `${dx.toFixed(1)}px`,
+        dy: `${dy.toFixed(1)}px`,
+        s: Number(startScale.toFixed(3)),
+      };
+    } else {
+      windowOriginRef.current = { dx: '0px', dy: '18px', s: 0.16 };
+    }
+
     setSearchOpen(false);
     setControlOpen(false);
     setIslandExpanded(false);
@@ -542,9 +868,147 @@ export default function App() {
     });
   }, []);
 
+  // App Manager & Home/Dock Reordering Handlers
+  const handleToggleHomeApp = useCallback(
+    (id: AppId) => {
+      if (id === 'settings') {
+        showToast('تنظیمات همیشه در صفحه اصلی می‌ماند');
+        return;
+      }
+      setHomeOrder((prev) => {
+        if (prev.includes(id)) {
+          showToast('برنامه از صفحه اصلی پنهان شد');
+          return prev.filter((x) => x !== id);
+        }
+        showToast('برنامه به صفحه اصلی اضافه شد');
+        return [...prev, id];
+      });
+    },
+    [showToast]
+  );
+
+  const handleToggleDockApp = useCallback(
+    (id: AppId) => {
+      setDockOrder((prev) => {
+        if (prev.includes(id)) {
+          showToast('برنامه از داک برداشته شد');
+          return prev.filter((x) => x !== id);
+        }
+        if (prev.length >= 5) {
+          showToast('داک حداکثر ۵ برنامه می‌پذیرد');
+          return prev;
+        }
+        showToast('برنامه به داک سنجاق شد');
+        return [...prev, id];
+      });
+    },
+    [showToast]
+  );
+
+  const handleMoveHomeApp = useCallback((id: AppId, dir: -1 | 1) => {
+    setHomeOrder((prev) => {
+      const idx = prev.indexOf(id);
+      if (idx < 0) return prev;
+      const target = idx + dir;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [item] = next.splice(idx, 1);
+      next.splice(target, 0, item);
+      return next;
+    });
+  }, []);
+
+  const handleMoveDockApp = useCallback((id: AppId, dir: -1 | 1) => {
+    setDockOrder((prev) => {
+      const idx = prev.indexOf(id);
+      if (idx < 0) return prev;
+      const target = idx + dir;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [item] = next.splice(idx, 1);
+      next.splice(target, 0, item);
+      return next;
+    });
+  }, []);
+
+  const handleResetLayout = useCallback(() => {
+    setHomeOrder(DEFAULT_HOME_IDS);
+    setDockOrder(DEFAULT_DOCK_IDS);
+    showToast('چیدمان پیش‌فرض بازگردانی شد');
+  }, [showToast]);
+
+  const handleEnterEditMode = useCallback(() => {
+    closeApp();
+    window.setTimeout(() => {
+      setEditMode(true);
+      triggerHaptic('medium');
+    }, 260);
+  }, [closeApp]);
+
+  const handleLongPressHomeIcon = useCallback(() => {
+    triggerHaptic('medium');
+    setEditMode(true);
+  }, []);
+
+  const handleDragPointerDown = useCallback((id: AppId, e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.preventDefault();
+    draggingIdRef.current = id;
+    setDraggingId(id);
+    setDropTargetId(null);
+    triggerHaptic('light');
+  }, []);
+
+  useEffect(() => {
+    if (!editMode) {
+      draggingIdRef.current = null;
+      setDraggingId(null);
+      setDropTargetId(null);
+      return;
+    }
+    const onMove = (e: PointerEvent) => {
+      const activeId = draggingIdRef.current;
+      if (!activeId) return;
+      const hit = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-app-slot]');
+      const overId = hit?.getAttribute('data-app-slot') as AppId | null;
+      if (!overId || overId === activeId) {
+        setDropTargetId(null);
+        return;
+      }
+      setDropTargetId(overId);
+      setHomeOrder((prev) => {
+        const fromIdx = prev.indexOf(activeId);
+        const toIdx = prev.indexOf(overId);
+        if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+        const next = [...prev];
+        const [item] = next.splice(fromIdx, 1);
+        next.splice(toIdx, 0, item);
+        return next;
+      });
+    };
+    const onUp = () => {
+      if (draggingIdRef.current) {
+        draggingIdRef.current = null;
+        setDraggingId(null);
+        setDropTargetId(null);
+      }
+    };
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [editMode]);
+
   const handleOpenClock = useCallback(() => openApp('clock'), [openApp]);
   const handleOpenSpy = useCallback(() => openApp('spy'), [openApp]);
   const handleOpenSettings = useCallback(() => openApp('settings'), [openApp]);
+  const handleVoiceStatusChange = useCallback((active: boolean, code?: string) => {
+    setSpyVoice((prev) => (prev.active === active && prev.code === code ? prev : { active, code }));
+  }, []);
   const handleToggleExpand = useCallback(() => setIslandExpanded((e) => !e), []);
   const handleCloseExpand = useCallback(() => setIslandExpanded(false), []);
   const handleOpenSearch = useCallback(() => {
@@ -596,13 +1060,15 @@ export default function App() {
         } else if (controlOpen) {
           setControlOpen(false);
         } else if (activeApp) {
-          setActiveApp(null);
+          closeApp();
+        } else if (editMode) {
+          setEditMode(false);
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeApp, controlOpen, islandExpanded, searchOpen]);
+  }, [activeApp, closeApp, controlOpen, editMode, islandExpanded, searchOpen]);
 
   const clockStr = useMemo(() => {
     try {
@@ -633,14 +1099,17 @@ export default function App() {
   const activeMeta = OS_APPS.find((a) => a.id === activeApp);
   const homeApps = useMemo(
     () =>
-      activeApps.filter((a) =>
-        ['weather', 'markets', 'clock', 'games', 'spy', 'music', 'anime', 'hextris', 'tetris', 'tower', 'xo', 'breakout', 'puzzle2048', 'calculator', 'notes', 'settings'].includes(a.id)
-      ),
-    [activeApps]
+      homeOrder
+        .map((id) => activeApps.find((a) => a.id === id))
+        .filter((a): a is NonNullable<typeof a> => Boolean(a)),
+    [activeApps, homeOrder]
   );
   const dockApps = useMemo(
-    () => DOCK_IDS.map((id) => activeApps.find((a) => a.id === id)).filter(Boolean) as typeof OS_APPS,
-    [activeApps]
+    () =>
+      dockOrder
+        .map((id) => activeApps.find((a) => a.id === id))
+        .filter((a): a is NonNullable<typeof a> => Boolean(a)),
+    [activeApps, dockOrder]
   );
 
   const recentAppItems = useMemo(
@@ -830,11 +1299,16 @@ export default function App() {
           const next = e.currentTarget.scrollTop > 10;
           if (next !== homeScrolled) setHomeScrolled(next);
         }}
-        className={`relative z-10 h-full overflow-y-auto no-scrollbar overscroll-y-contain px-4 sm:px-8 home-safe-pt pb-28 sm:pb-24 transition-opacity duration-200 ${
+        onClick={(e) => {
+          if (editMode && e.target === e.currentTarget) {
+            setEditMode(false);
+          }
+        }}
+        className={`relative z-10 h-full overflow-y-auto overflow-x-hidden no-scrollbar overscroll-y-contain px-4 sm:px-8 home-safe-pt pb-28 sm:pb-24 transition-[opacity,transform] duration-[380ms] ease-[cubic-bezier(0.32,0.72,0,1)] ${
           homeScrolled ? 'scroll-mask-home-scrolled' : 'scroll-mask-home'
-        } ${activeApp ? 'opacity-0 invisible pointer-events-none' : 'opacity-100 visible'}`}
+        } ${activeApp && !windowClosing ? 'opacity-0 scale-[0.95] pointer-events-none' : 'opacity-100 scale-100'}`}
       >
-        <div className="max-w-5xl xl:max-w-6xl mx-auto space-y-4 sm:space-y-6">
+        <div className="max-w-5xl xl:max-w-6xl mx-auto space-y-3 sm:space-y-6">
           {/* Site Announcement Ribbon (controlled via standalone /admin) */}
           {siteConfig.announcementEnabled && siteConfig.announcementText && (
             <div className="rounded-2xl liquid-card liquid-specular px-4 py-2.5 text-white text-xs sm:text-sm flex items-center gap-2.5 glass-text">
@@ -897,14 +1371,14 @@ export default function App() {
           <div className="grid grid-cols-2 lg:grid-cols-12 gap-3 sm:gap-4 items-stretch">
             {/* Weather Optical Glass Pane */}
             <button
-              onClick={() => openApp('weather')}
+              onClick={(e) => openApp('weather', e.currentTarget)}
               onPointerEnter={(e) => {
                 handleGlassPointerEnter(e);
                 preloadAppChunk('weather');
               }}
               onPointerLeave={handleGlassPointerLeave}
               onPointerMove={handleGlassPointerMove}
-              className="lg:col-span-4 rounded-[26px] liquid-card liquid-card-sky liquid-specular glass-widget-contain bg-gradient-to-br from-sky-500/75 via-blue-600/75 to-indigo-800/80 border border-white/25 p-4 sm:p-5 text-white text-right flex flex-col justify-between min-h-[128px] sm:min-h-[146px] hover:scale-[1.015] active:scale-[0.985] transition-transform duration-200"
+              className="lg:col-span-4 rounded-[24px] sm:rounded-[26px] liquid-card liquid-card-sky liquid-specular glass-widget-contain bg-gradient-to-br from-sky-500/75 via-blue-600/75 to-indigo-800/80 border border-white/25 p-3.5 sm:p-5 text-white text-right flex flex-col justify-between min-h-[106px] sm:min-h-[146px] hover:scale-[1.015] active:scale-[0.985] transition-transform duration-200"
             >
               <div className="relative z-10 flex items-start justify-between glass-text">
                 <div>
@@ -927,14 +1401,14 @@ export default function App() {
 
             {/* Markets Optical Glass Pane (Sheer translucent — zero ugly navy slab!) */}
             <button
-              onClick={() => openApp('markets')}
+              onClick={(e) => openApp('markets', e.currentTarget)}
               onPointerEnter={(e) => {
                 handleGlassPointerEnter(e);
                 preloadAppChunk('markets');
               }}
               onPointerLeave={handleGlassPointerLeave}
               onPointerMove={handleGlassPointerMove}
-              className="lg:col-span-4 rounded-[26px] liquid-card liquid-specular glass-widget-contain bg-slate-900/70 border border-white/20 p-4 sm:p-5 text-white text-right flex flex-col justify-between min-h-[128px] sm:min-h-[146px] hover:scale-[1.015] active:scale-[0.985] transition-transform duration-200"
+              className="lg:col-span-4 rounded-[24px] sm:rounded-[26px] liquid-card liquid-specular glass-widget-contain bg-slate-900/70 border border-white/20 p-3.5 sm:p-5 text-white text-right flex flex-col justify-between min-h-[106px] sm:min-h-[146px] hover:scale-[1.015] active:scale-[0.985] transition-transform duration-200"
             >
               <div className="relative z-10 flex items-center justify-between text-[11px] sm:text-xs text-white/90 glass-text">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-white">
@@ -966,14 +1440,14 @@ export default function App() {
 
             {/* Flagship Spy Online Key-Art Pane */}
             <button
-              onClick={() => openApp('spy')}
+              onClick={(e) => openApp('spy', e.currentTarget)}
               onPointerEnter={(e) => {
                 handleGlassPointerEnter(e);
                 preloadAppChunk('spy');
               }}
               onPointerLeave={handleGlassPointerLeave}
               onPointerMove={handleGlassPointerMove}
-              className="col-span-2 lg:col-span-4 relative rounded-[26px] overflow-hidden liquid-specular glass-widget-contain border border-white/35 p-4 sm:p-5 text-white text-right flex flex-col justify-end min-h-[112px] sm:min-h-[146px] hover:scale-[1.015] active:scale-[0.985] transition-transform duration-200 shadow-[0_18px_44px_rgba(2,10,28,0.42)]"
+              className="col-span-2 lg:col-span-4 relative rounded-[24px] sm:rounded-[26px] overflow-hidden liquid-specular glass-widget-contain border border-white/35 p-3.5 sm:p-5 text-white text-right flex flex-col justify-end min-h-[92px] sm:min-h-[146px] hover:scale-[1.015] active:scale-[0.985] transition-transform duration-200 shadow-[0_18px_44px_rgba(2,10,28,0.42)]"
             >
               <img
                 src={GENERATED_ASSETS.spyKeyArt}
@@ -994,12 +1468,55 @@ export default function App() {
             </button>
           </div>
 
-          {/* Symmetrical 16-App Grid (2×8 Desktop / 4×4 Mobile — Zero Orphans!) */}
-          <section className="space-y-3 pt-1">
-            <h2 className="text-xs font-medium text-white/80 px-1 glass-text">
-              برنامه‌ها و بازی‌های منتخب
-            </h2>
-            <div className="grid grid-cols-4 md:grid-cols-8 gap-y-5 sm:gap-y-6 gap-x-2 sm:gap-x-3 justify-items-center">
+          {/* Balanced Customizable App Grid (2×6 Desktop/Tablet · 3×4 Mobile — hold any icon to reorder) */}
+          <section className="max-w-4xl mx-auto space-y-2.5 sm:space-y-4 pt-1 sm:pt-4">
+            {editMode ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-slate-950/72 backdrop-blur-xl border border-white/25 text-white shadow-lg">
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
+                  <span>در حال ویرایش چیدمان · بکشید و رها کنید</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleResetLayout}
+                    className="px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 text-[11px] font-medium inline-flex items-center gap-1 transition-colors"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>بازنشانی</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openApp('settings')}
+                    className="px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 text-[11px] font-medium inline-flex items-center gap-1 transition-colors"
+                  >
+                    <Settings className="w-3 h-3" />
+                    <span>مدیریت</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditMode(false)}
+                    className="px-3 py-1 rounded-full bg-white text-slate-950 text-[11px] font-bold inline-flex items-center gap-1 hover:bg-slate-200 transition-colors"
+                  >
+                    <Check className="w-3 h-3 stroke-[2.5]" />
+                    <span>اتمام</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between px-1">
+                <h2 className="text-xs font-semibold text-white/95 glass-text">
+                  برنامه‌های اصلی
+                </h2>
+                <button
+                  onClick={(e) => openApp('games', e.currentTarget)}
+                  className="text-[11px] font-semibold text-white bg-slate-950/42 hover:bg-slate-950/60 backdrop-blur-md border border-white/18 px-3 py-1 rounded-full transition-colors glass-text"
+                >
+                  همه بازی‌ها در گیم هاب ←
+                </button>
+              </div>
+            )}
+            <div className="grid grid-cols-4 sm:grid-cols-6 gap-y-3 sm:gap-y-7 gap-x-2.5 sm:gap-x-6 justify-items-center">
               {homeApps.map((app, idx) => (
                 <AppIconButton
                   key={app.id}
@@ -1008,6 +1525,12 @@ export default function App() {
                   onOpen={openApp}
                   onPreload={preloadAppChunk}
                   staggerIndex={idx}
+                  editMode={editMode}
+                  isDragging={draggingId === app.id}
+                  isDropTarget={dropTargetId === app.id && draggingId !== app.id}
+                  onLongPress={handleLongPressHomeIcon}
+                  onRemoveFromHome={handleToggleHomeApp}
+                  onDragPointerDown={handleDragPointerDown}
                   isActive={
                     (app.id === 'music' && isPlaying) ||
                     (app.id === 'spy' && spyVoice.active) ||
@@ -1020,19 +1543,31 @@ export default function App() {
         </div>
       </main>
 
-      {/* Active App Window (Full-bleed sculpted glass sheet — no top status bar offset!) */}
+      {/* Active App Window (Pure GPU Web Animations API — silky full expansion from icon with zero snap) */}
       {activeApp && (
         <div
-          className="fixed inset-0 z-40 sm:p-4 md:p-5 flex items-center justify-center animate-os-window"
+          className={`fixed inset-0 z-40 sm:p-4 md:p-5 flex items-center justify-center ${
+            windowClosing ? 'pointer-events-none' : ''
+          }`}
           role="dialog"
           aria-label={activeMeta ? getLabel(activeMeta.id, activeMeta.name) : 'برنامه'}
         >
-          <div className="w-full h-full max-w-6xl bg-slate-950 liquid-window sm:rounded-[30px] overflow-hidden border-0 sm:border border-white/25 shadow-[0_28px_90px_rgba(0,0,0,0.68)] flex flex-col">
+          <div
+            ref={backdropElRef}
+            aria-hidden="true"
+            className="os-backdrop-layer absolute inset-0 bg-slate-950/60"
+          />
+          <div
+            key={activeApp}
+            ref={windowElRef}
+            style={{ contain: 'layout paint' }}
+            className="os-window-shell relative z-10 w-full h-full max-w-6xl bg-[#070b14] liquid-window rounded-none sm:rounded-[30px] overflow-hidden border-0 sm:border border-white/25 shadow-[0_28px_90px_rgba(0,0,0,0.68)] flex flex-col"
+          >
             {/* Minimal Floating Glass Window Chrome */}
             <div className="h-13 px-3 sm:px-5 bg-slate-900/90 liquid-window-header border-b border-white/10 flex items-center justify-between gap-3 shrink-0 text-white">
               <button
-                onClick={() => setActiveApp(null)}
-                className="px-3.5 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1 transition-colors"
+                onClick={closeApp}
+                className="px-3.5 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1 transition-all active:scale-95"
               >
                 <ChevronRight className="w-4 h-4" />
                 <span>خانه</span>
@@ -1051,25 +1586,36 @@ export default function App() {
                   </button>
                 )}
                 <button
-                  onClick={() => setActiveApp(null)}
+                  onClick={closeApp}
                   aria-label="بستن برنامه"
                   title="بازگشت (Esc)"
-                  className="p-2 rounded-full hover:bg-white/12 transition-colors"
+                  className="p-2 rounded-full hover:bg-white/12 transition-all active:scale-95"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
 
-            {/* App Body (Lazy-loaded chunks with instant sleek fallback) */}
-            <div className="flex-1 overflow-y-auto os-scroll">
-              <Suspense
-                fallback={
-                  <div className="h-full min-h-[260px] flex items-center justify-center bg-slate-950/60">
-                    <div className="w-7 h-7 rounded-full border-2 border-white/15 border-t-sky-400 animate-spin" />
+            {/* App Body (ultra-light iOS icon splash while zooming, then calm fade-in so 0 frames stall!) */}
+            <div className="flex-1 overflow-y-auto overflow-x-hidden os-scroll no-scrollbar bg-[#070b14]">
+              {!windowContentReady ? (
+                <div className="h-full w-full flex flex-col items-center justify-center gap-4 bg-gradient-to-b from-slate-900/70 to-[#070b14]">
+                  <div className="w-20 h-20 rounded-[24px] overflow-hidden shadow-2xl ring-1 ring-white/25">
+                    <IosAppGlyph id={activeApp} />
                   </div>
-                }
-              >
+                  <div className="text-base font-bold text-white/90">
+                    {activeMeta ? getLabel(activeMeta.id, activeMeta.name) : ''}
+                  </div>
+                </div>
+              ) : (
+                <div className="h-full w-full animate-calm-fade">
+                  <Suspense
+                    fallback={
+                      <div className="h-full min-h-[260px] flex items-center justify-center bg-slate-950/60">
+                        <div className="w-7 h-7 rounded-full border-2 border-white/15 border-t-sky-400 animate-spin" />
+                      </div>
+                    }
+                  >
                 {activeApp === 'weather' && <WeatherApp />}
                 {activeApp === 'markets' && <MarketsApp />}
                 {activeApp === 'clock' && (
@@ -1097,6 +1643,17 @@ export default function App() {
                     eitaaInfo={eitaaInfo}
                     playerName={playerName}
                     onChangePlayerName={setPlayerName}
+                    homeOrder={homeOrder}
+                    dockOrder={dockOrder}
+                    disabledApps={siteConfig.disabledApps}
+                    labelOverrides={siteConfig.appLabelOverrides}
+                    onToggleHomeApp={handleToggleHomeApp}
+                    onToggleDockApp={handleToggleDockApp}
+                    onMoveHomeApp={handleMoveHomeApp}
+                    onMoveDockApp={handleMoveDockApp}
+                    onResetLayout={handleResetLayout}
+                    onEnterEditMode={handleEnterEditMode}
+                    onOpenApp={(id) => openApp(id)}
                   />
                 )}
                 {activeApp === 'music' && (
@@ -1130,7 +1687,7 @@ export default function App() {
                     playerName={playerName}
                     onChangePlayerName={setPlayerName}
                     initialRoomCode={deepRoomCode}
-                    onVoiceStatusChange={(active, code) => setSpyVoice({ active, code })}
+                    onVoiceStatusChange={handleVoiceStatusChange}
                   />
                 )}
                 {activeApp === 'hextris' && <GameHextris />}
@@ -1139,12 +1696,21 @@ export default function App() {
                 {activeApp === 'xo' && <GameXO initialRoomCode={deepRoomCode} />}
                 {activeApp === 'breakout' && <GameBreakout />}
                 {activeApp === 'puzzle2048' && <Game2048 />}
-              </Suspense>
+                {activeApp === 'quiz' && (
+                  <QuizApp playerName={playerName} onChangePlayerName={setPlayerName} />
+                )}
+                {activeApp === 'dating' && <DatingApp defaultName={playerName} />}
+                {activeApp === 'aichat' && <AiChatApp />}
+                {activeApp === 'negareno' && <NegarenoGamesApp />}
+                {activeApp === 'camera' && <CameraApp />}
+                  </Suspense>
+                </div>
+              )}
             </div>
 
             {/* iOS Home Indicator Bar */}
             <button
-              onClick={() => setActiveApp(null)}
+              onClick={closeApp}
               aria-label="بازگشت به صفحه اصلی"
               className="h-5 bg-slate-950/90 flex items-center justify-center shrink-0 safe-pb group focus:outline-none"
             >

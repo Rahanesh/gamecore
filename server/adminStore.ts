@@ -12,6 +12,7 @@ const ALLOWED_WALLPAPERS: WallpaperId[] = ['dusk', 'glass', 'ocean', 'desert', '
 const ALLOWED_APPS: AppId[] = [
   'weather', 'markets', 'games', 'spy', 'xo', 'hextris', 'tetris', 'tower',
   'breakout', 'puzzle2048', 'music', 'anime', 'calculator', 'notes', 'clock', 'settings',
+  'quiz', 'dating', 'aichat', 'negareno',
 ];
 
 export const DEFAULT_SITE_CONFIG: SiteConfig = {

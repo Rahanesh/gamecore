@@ -13,9 +13,24 @@
   #root {
     height: 100%;
     width: 100%;
+    overflow-x: hidden;
     font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior-y: none;
+  }
+
+  /* Hide all vertical & horizontal scrollbars across the entire mini app */
+  *,
+  *::before,
+  *::after {
+    scrollbar-width: none !important;
+    -ms-overflow-style: none !important;
+  }
+
+  *::-webkit-scrollbar {
+    display: none !important;
+    width: 0 !important;
+    height: 0 !important;
   }
 }
 
@@ -29,34 +44,67 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Smooth iOS-inspired spring compositor transitions */
+/* Smooth, continuous iOS-style icon-to-fullscreen window transitions */
 @keyframes os-window-in {
+  0% {
+    opacity: 0.28;
+    transform: translate3d(var(--win-dx, 0px), var(--win-dy, 18px), 0) scale(var(--win-s, 0.14));
+  }
+  18% {
+    opacity: 0.94;
+  }
+  34% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes os-window-out {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  68% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--win-dx, 0px), var(--win-dy, 18px), 0) scale(var(--win-s, 0.14));
+  }
+}
+
+@keyframes os-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes os-backdrop-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes calm-fade {
   from {
     opacity: 0;
-    transform: scale(0.92) translateY(18px);
-  }
-  65% {
-    opacity: 1;
-    transform: scale(1.008) translateY(-1px);
+    transform: translate3d(0, 8px, 0);
   }
   to {
     opacity: 1;
-    transform: scale(1) translateY(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes os-icon-enter {
   from {
     opacity: 0;
-    transform: scale(0.76) translateY(12px);
-  }
-  70% {
-    opacity: 1;
-    transform: scale(1.025) translateY(-1px);
+    transform: scale(0.86) translate3d(0, 10px, 0);
   }
   to {
     opacity: 1;
-    transform: scale(1) translateY(0);
+    transform: scale(1) translate3d(0, 0, 0);
   }
 }
 
@@ -162,12 +210,70 @@
   contain: layout style;
 }
 
+/* Pure GPU compositor layer for zero-jank full icon-to-fullscreen expansion (NO border-radius/clip animation stalls!) */
+@keyframes os-jiggle {
+  0%, 100% {
+    transform: rotate(-1.6deg) translate3d(0, 0, 0);
+  }
+  50% {
+    transform: rotate(1.6deg) translate3d(0, -1px, 0);
+  }
+}
+
+.animate-icon-jiggle {
+  animation: os-jiggle 260ms ease-in-out infinite;
+  will-change: transform;
+}
+
+.os-window-shell {
+  transform-origin: 50% 50%;
+  will-change: transform, opacity;
+  backface-visibility: hidden;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+.os-backdrop-layer {
+  will-change: opacity;
+  transition: opacity 320ms cubic-bezier(0.25, 0.8, 0.25, 1);
+}
+
+.os-backdrop-layer[data-phase="entering"],
+.os-backdrop-layer[data-phase="closing"] {
+  opacity: 0;
+}
+
+.os-backdrop-layer[data-phase="open"] {
+  opacity: 1;
+}
+
 .animate-os-window {
-  animation: os-window-in 290ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  transform-origin: 50% 50%;
+  animation: os-window-in 460ms cubic-bezier(0.4, 0, 0.2, 1) both;
+  will-change: transform, opacity;
+  backface-visibility: hidden;
+}
+
+.animate-os-window-out {
+  transform-origin: 50% 50%;
+  animation: os-window-out 340ms cubic-bezier(0.4, 0, 0.2, 1) both;
+  will-change: transform, opacity;
+  backface-visibility: hidden;
+}
+
+.animate-os-backdrop-in {
+  animation: os-backdrop-in 380ms cubic-bezier(0.25, 0.8, 0.25, 1) both;
+}
+
+.animate-os-backdrop-out {
+  animation: os-backdrop-out 300ms ease-in both;
+}
+
+.animate-calm-fade {
+  animation: calm-fade 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .animate-icon-enter {
-  animation: os-icon-enter 380ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  animation: os-icon-enter 420ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .animate-os-sheet {
@@ -249,28 +355,16 @@
   transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Elegant thin scrollbars inside app windows */
+/* Smooth hidden scroll containers inside app windows */
 .os-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
 
 .os-scroll::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
-}
-
-.os-scroll::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.os-scroll::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.26);
-  border-radius: 9999px;
-}
-
-.os-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.48);
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .no-scrollbar {
@@ -535,14 +629,18 @@
 }
 
 .theme-glass .liquid-window {
-  background: linear-gradient(160deg, rgba(10, 18, 36, 0.88) 0%, rgba(5, 10, 22, 0.94) 100%) !important;
-  backdrop-filter: blur(18px) saturate(170%) !important;
-  -webkit-backdrop-filter: blur(18px) saturate(170%) !important;
-  border: 1px solid rgba(255, 255, 255, 0.28) !important;
+  background: linear-gradient(160deg, rgba(10, 18, 36, 0.9) 0%, rgba(5, 10, 22, 0.96) 100%) !important;
+  border: 0 !important;
   box-shadow:
     0 32px 92px rgba(2, 8, 24, 0.72),
     inset 0 1.5px 0 rgba(255, 255, 255, 0.42),
     inset 0 -1px 0 rgba(125, 211, 252, 0.18) !important;
+}
+
+@media (min-width: 640px) {
+  .theme-glass .liquid-window {
+    border: 1px solid rgba(255, 255, 255, 0.28) !important;
+  }
 }
 
 .theme-glass .liquid-window-header {
@@ -574,7 +672,13 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .os-window-shell,
+  .os-backdrop-layer,
+  .animate-icon-jiggle,
   .animate-os-window,
+  .animate-os-window-out,
+  .animate-os-backdrop-in,
+  .animate-os-backdrop-out,
   .animate-os-sheet,
   .animate-tile-pop,
   .animate-eq-bar,

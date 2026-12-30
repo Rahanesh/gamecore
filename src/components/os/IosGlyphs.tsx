@@ -173,25 +173,45 @@ export const IosAppGlyph = memo(function IosAppGlyph({ id }: { id: AppId }) {
       return (
         <svg viewBox="0 0 64 64" className="w-full h-full">
           <defs>
-            <linearGradient id="spBg" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stopColor="#1e1b2e" />
-              <stop offset="55%" stopColor="#7c2d12" />
+            <linearGradient id="spBg2" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#090d16" />
+              <stop offset="52%" stopColor="#172554" />
+              <stop offset="100%" stopColor="#0f766e" />
+            </linearGradient>
+            <linearGradient id="spHat" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#334155" />
+              <stop offset="100%" stopColor="#020617" />
+            </linearGradient>
+            <linearGradient id="spBand" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stopColor="#f59e0b" />
+              <stop offset="55%" stopColor="#fef08a" />
               <stop offset="100%" stopColor="#d97706" />
             </linearGradient>
+            <radialGradient id="spRadar" cx="50%" cy="50%" r="50%">
+              <stop offset="65%" stopColor="rgba(45,212,191,0)" />
+              <stop offset="100%" stopColor="rgba(45,212,191,0.28)" />
+            </radialGradient>
           </defs>
-          <rect width="64" height="64" fill="url(#spBg)" />
-          {/* Fedora hat */}
-          <ellipse cx="32" cy="27" rx="20" ry="4.5" fill="#0f172a" />
-          <path d="M20 26 L23 14 C25 12 39 12 41 14 L44 26 Z" fill="#1e293b" />
-          <rect x="21.5" y="21.5" width="21" height="3.2" rx="1" fill="#fbbf24" />
-          {/* Collar / Eyes */}
-          <path d="M16 49 L25 36 L32 42 L39 36 L48 49 Z" fill="#0f172a" />
-          <rect x="23" y="31" width="6.5" height="2.4" rx="1.2" fill="#fef3c7" />
-          <rect x="34.5" y="31" width="6.5" height="2.4" rx="1.2" fill="#fef3c7" />
-          {/* Tiny mic badge */}
-          <circle cx="48" cy="48" r="8" fill="#10b981" stroke="#0f172a" strokeWidth="2" />
-          <rect x="46" y="43.5" width="4" height="6" rx="2" fill="#fff" />
-          <path d="M44.5 47.5a3.5 3.5 0 0 0 7 0" fill="none" stroke="#fff" strokeWidth="1.2" strokeLinecap="round" />
+          <rect width="64" height="64" fill="url(#spBg2)" />
+          {/* Subtle stealth radar rings */}
+          <circle cx="32" cy="32" r="24" fill="url(#spRadar)" stroke="rgba(45,212,191,0.24)" strokeWidth="1" />
+          <circle cx="32" cy="32" r="17" fill="none" stroke="rgba(255,255,255,0.1)" strokeWidth="0.9" strokeDasharray="3 3" />
+          {/* Modern upturned trench collar */}
+          <path d="M13 54 L22 39 L32 45 L42 39 L51 54 Z" fill="#0b1220" stroke="rgba(255,255,255,0.14)" strokeWidth="0.8" />
+          <path d="M25 41 L32 46 L39 41" fill="none" stroke="#2dd4bf" strokeWidth="1.2" strokeLinecap="round" strokeOpacity="0.65" />
+          {/* Glowing stealth visor eyes */}
+          <path d="M20.5 34.5 L28 33.2 L28.5 35.8 L21.5 36.8 Z" fill="#fef08a" />
+          <path d="M43.5 34.5 L36 33.2 L35.5 35.8 L42.5 36.8 Z" fill="#fef08a" />
+          {/* Sculpted noir fedora */}
+          <path d="M10 27.5 Q32 23 54 27.5 Q32 32.5 10 27.5 Z" fill="#020617" />
+          <path d="M19 26.5 L22.5 13.5 C25 11.2 39 11.2 41.5 13.5 L45 26.5 Z" fill="url(#spHat)" />
+          <path d="M21 21.8 Q32 19.8 43 21.8 L43.8 24.8 Q32 22.8 20.2 24.8 Z" fill="url(#spBand)" />
+          {/* Top-right specular brim gleam */}
+          <path d="M24 14.5 L39 14.5" stroke="rgba(255,255,255,0.28)" strokeWidth="1.2" strokeLinecap="round" />
+          {/* Live encrypted voice dot */}
+          <circle cx="48.5" cy="48.5" r="7.5" fill="#10b981" stroke="#090d16" strokeWidth="2" />
+          <rect x="46.8" y="44.5" width="3.4" height="5.2" rx="1.7" fill="#ffffff" />
+          <path d="M45.2 48.2a3.3 3.3 0 0 0 6.6 0" fill="none" stroke="#ffffff" strokeWidth="1.15" strokeLinecap="round" />
         </svg>
       );
 
@@ -464,6 +484,151 @@ export const IosAppGlyph = memo(function IosAppGlyph({ id }: { id: AppId }) {
             <circle r="8.5" fill="#334155" />
             <circle r="4.5" fill="#94a3b8" />
           </g>
+        </svg>
+      );
+
+    case 'quiz':
+      return (
+        <svg viewBox="0 0 64 64" className="w-full h-full">
+          <defs>
+            <linearGradient id="qzBg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#6366f1" />
+              <stop offset="55%" stopColor="#8b5cf6" />
+              <stop offset="100%" stopColor="#ec4899" />
+            </linearGradient>
+          </defs>
+          <rect width="64" height="64" fill="url(#qzBg)" />
+          <circle cx="32" cy="30" r="19" fill="rgba(255,255,255,0.16)" />
+          <path
+            d="M25 23.5c0-4 3.2-7 7.4-7 4.2 0 7.1 2.8 7.1 6.5 0 3.2-1.8 5-4.3 6.4-1.8 1-2.4 2-2.4 3.9v1.2"
+            fill="none"
+            stroke="#ffffff"
+            strokeWidth="4.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <circle cx="32.7" cy="42.5" r="3" fill="#fef08a" />
+          <path d="M47 13l1.3 3.2L51.5 17.5l-3.2 1.3L47 22l-1.3-3.2-3.2-1.3 3.2-1.3Z" fill="#fef08a" />
+        </svg>
+      );
+
+    case 'dating':
+      return (
+        <svg viewBox="0 0 64 64" className="w-full h-full">
+          <defs>
+            <linearGradient id="dtBg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#fb7185" />
+              <stop offset="50%" stopColor="#f43f5e" />
+              <stop offset="100%" stopColor="#c026d3" />
+            </linearGradient>
+            <radialGradient id="dtGlow" cx="30%" cy="22%" r="70%">
+              <stop offset="0%" stopColor="rgba(255,255,255,0.38)" />
+              <stop offset="100%" stopColor="rgba(255,255,255,0)" />
+            </radialGradient>
+          </defs>
+          <rect width="64" height="64" fill="url(#dtBg)" />
+          <rect width="64" height="64" fill="url(#dtGlow)" />
+          {/* Secondary translucent overlapping heart */}
+          <path
+            d="M39.5 41.5S27.5 34 27.5 25.4c0-3.9 3.1-6.7 6.8-6.7 2.2 0 4.1 1.1 5.2 2.9 1.1-1.8 3-2.9 5.2-2.9 3.7 0 6.8 2.8 6.8 6.7 0 8.6-12 16.1-12 16.1Z"
+            fill="rgba(255,255,255,0.42)"
+          />
+          {/* Primary glossy chat-heart mark */}
+          <path
+            d="M27.5 48S12.5 38.6 12.5 27.8c0-4.9 3.9-8.5 8.6-8.5 2.8 0 5.1 1.4 6.4 3.6 1.3-2.2 3.6-3.6 6.4-3.6 4.7 0 8.6 3.6 8.6 8.5C42.5 38.6 27.5 48 27.5 48Z"
+            fill="#ffffff"
+          />
+          {/* Subtle golden spark */}
+          <path
+            d="M47 12l1.2 2.8L51 16l-2.8 1.2L47 20l-1.2-2.8L43 16l2.8-1.2Z"
+            fill="#fef08a"
+          />
+        </svg>
+      );
+
+    case 'aichat':
+      return (
+        <svg viewBox="0 0 64 64" className="w-full h-full">
+          <defs>
+            <linearGradient id="aiBg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#0f172a" />
+              <stop offset="55%" stopColor="#0284c7" />
+              <stop offset="100%" stopColor="#2dd4bf" />
+            </linearGradient>
+          </defs>
+          <rect width="64" height="64" fill="url(#aiBg)" />
+          <path
+            d="M32 11l3.6 10.6L46.2 25.2l-10.6 3.6L32 39.4l-3.6-10.6L17.8 25.2l10.6-3.6Z"
+            fill="#ffffff"
+          />
+          <path d="M47 36l1.8 4.8L53.6 42.6l-4.8 1.8L47 49.2l-1.8-4.8-4.8-1.8 4.8-1.8Z" fill="#99f6e4" />
+          <path d="M17 39l1.4 3.6L22 44l-3.6 1.4L17 49l-1.4-3.6L12 44l3.6-1.4Z" fill="#bae6fd" />
+        </svg>
+      );
+
+    case 'negareno':
+      return (
+        <svg viewBox="0 0 64 64" className="w-full h-full">
+          <defs>
+            <linearGradient id="ngBg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#0f766e" />
+              <stop offset="55%" stopColor="#0d9488" />
+              <stop offset="100%" stopColor="#f59e0b" />
+            </linearGradient>
+          </defs>
+          <rect width="64" height="64" fill="url(#ngBg)" />
+          <rect x="13" y="13" width="16" height="16" rx="4.5" fill="#10b981" stroke="#fff" strokeWidth="1.6" />
+          <rect x="35" y="13" width="16" height="16" rx="4.5" fill="#fbbf24" stroke="#fff" strokeWidth="1.6" />
+          <rect x="13" y="35" width="16" height="16" rx="4.5" fill="#f8fafc" stroke="#fff" strokeWidth="1.6" />
+          <rect x="35" y="35" width="16" height="16" rx="4.5" fill="#38bdf8" stroke="#fff" strokeWidth="1.6" />
+          <circle cx="21" cy="21" r="2.6" fill="#ffffff" />
+          <circle cx="43" cy="21" r="2.6" fill="#78350f" />
+          <circle cx="18" cy="40" r="1.9" fill="#0f172a" />
+          <circle cx="24" cy="46" r="1.9" fill="#0f172a" />
+          <path d="M43 39l1.8 3.2L48 44l-3.2 1.8L43 49l-1.8-3.2L38 44l3.2-1.8Z" fill="#fff" />
+        </svg>
+      );
+
+    case 'camera':
+      return (
+        <svg viewBox="0 0 64 64" className="w-full h-full">
+          <defs>
+            <linearGradient id="camBg" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#3f3f46" />
+              <stop offset="50%" stopColor="#18181b" />
+              <stop offset="100%" stopColor="#09090b" />
+            </linearGradient>
+            <linearGradient id="camRim" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#e2e8f0" />
+              <stop offset="45%" stopColor="#64748b" />
+              <stop offset="100%" stopColor="#f1f5f9" />
+            </linearGradient>
+            <radialGradient id="camLens" cx="38%" cy="34%" r="65%">
+              <stop offset="0%" stopColor="#38bdf8" />
+              <stop offset="32%" stopColor="#1e3a8a" />
+              <stop offset="68%" stopColor="#0f172a" />
+              <stop offset="100%" stopColor="#020617" />
+            </radialGradient>
+          </defs>
+          <rect width="64" height="64" fill="url(#camBg)" />
+          {/* Camera body */}
+          <path
+            d="M12 22a6 6 0 0 1 6-6h6l2.4-3.6A2.8 2.8 0 0 1 28.7 11h6.6a2.8 2.8 0 0 1 2.3 1.4L40 16h6a6 6 0 0 1 6 6v23a6 6 0 0 1-6 6H18a6 6 0 0 1-6-6V22Z"
+            fill="#27272a"
+            stroke="rgba(255,255,255,0.2)"
+            strokeWidth="1.2"
+          />
+          {/* Subtle top flash dot */}
+          <circle cx="44" cy="23" r="2.2" fill="#fde047" />
+          {/* Outer metallic lens ring */}
+          <circle cx="32" cy="34" r="14.2" fill="url(#camRim)" />
+          <circle cx="32" cy="34" r="11.6" fill="#09090b" />
+          {/* Multi-coated optical sapphire glass */}
+          <circle cx="32" cy="34" r="9.6" fill="url(#camLens)" />
+          <circle cx="32" cy="34" r="5.2" fill="#020617" fillOpacity="0.65" />
+          {/* Specular optical reflections */}
+          <circle cx="28.2" cy="29.8" r="2.4" fill="#bae6fd" fillOpacity="0.72" />
+          <circle cx="36" cy="37.8" r="1.4" fill="#c084fc" fillOpacity="0.68" />
         </svg>
       );
   }

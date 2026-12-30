@@ -14,7 +14,12 @@ export type AppId =
   | 'calculator'
   | 'notes'
   | 'clock'
-  | 'settings';
+  | 'settings'
+  | 'quiz'
+  | 'dating'
+  | 'aichat'
+  | 'negareno'
+  | 'camera';
 
 export type ThemeMode = 'dark' | 'light' | 'glass';
 

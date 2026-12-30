@@ -1,7 +1,9 @@
+import 'dotenv/config';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
+import { Readable } from 'node:stream';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
@@ -25,6 +27,24 @@ import {
   verifyAdminPassword,
   verifyAdminToken,
 } from './server/adminStore';
+import {
+  fetchTrackStream,
+  getAhangifyStatus,
+  getArtistTracks,
+  getNewTracks,
+  getTopArtists,
+  getTopTracks,
+  getTrackDetail,
+  searchAhangifyTracks,
+  startAhangifySessionKeeper,
+} from './server/ahangifyService';
+import { runAiChat, streamAiChat } from './server/aiProxy';
+import {
+  DEFAULT_QUIZ_CATEGORIES,
+  DEFAULT_QUIZ_QUESTIONS,
+  type QuizCategory,
+  type QuizQuestion,
+} from './src/data/quizQuestions';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProd = process.env.NODE_ENV === 'production';
@@ -100,7 +120,57 @@ interface ClientMeta {
   avatarColor: string;
   spyRoomCode: string | null;
   xoRoomCode: string | null;
+  quizRoomCode: string | null;
+  datingProfile: {
+    id: string;
+    name: string;
+    gender: 'male' | 'female';
+    age: number;
+    province: string;
+    city: string;
+    education: string;
+    job: string;
+    goal: 'friendship' | 'marriage' | 'business';
+    interests: string[];
+    bio: string;
+    avatarColor: string;
+    avatarEmoji: string;
+    status: 'online' | 'searching' | 'chatting';
+  } | null;
 }
+
+interface QuizPlayerServer {
+  id: string;
+  name: string;
+  avatarColor: string;
+  ws: WebSocket | null;
+  score: number;
+  streak: number;
+  answeredIndex: number | null;
+  answeredAt: number | null;
+  lastCorrect: boolean | null;
+}
+
+interface QuizRoomServer {
+  code: string;
+  title: string;
+  hostId: string;
+  categoryId: string;
+  questionCount: number;
+  timePerQuestion: number;
+  phase: 'lobby' | 'question' | 'reveal' | 'ended';
+  questions: QuizQuestion[];
+  currentIndex: number;
+  questionStartedAt: number | null;
+  players: Map<string, QuizPlayerServer>;
+  timer?: NodeJS.Timeout;
+  isRandomMatch?: boolean;
+}
+
+const quizCategories: QuizCategory[] = [...DEFAULT_QUIZ_CATEGORIES];
+const quizQuestions: QuizQuestion[] = [...DEFAULT_QUIZ_QUESTIONS];
+const quizRooms = new Map<string, QuizRoomServer>();
+const datingClients = new Map<string, { ws: WebSocket; meta: ClientMeta }>();
 
 const AVATAR_COLORS = [
   '#2563eb', '#0d9488', '#d97706', '#e11d48', '#4f46e5', '#059669', '#ea580c', '#0284c7',
@@ -744,6 +814,262 @@ async function bootstrap() {
   });
 
   // -------------------------------------------------------------------------
+  // 7) Ahangify Music Proxy (graceful fallback when credentials absent)
+  // -------------------------------------------------------------------------
+  startAhangifySessionKeeper();
+
+  app.get('/api/music/status', (_req, res) => {
+    res.json(getAhangifyStatus());
+  });
+
+  app.get('/api/music/new', async (_req, res) => {
+    try {
+      const result = await getNewTracks();
+      res.setHeader('Cache-Control', 'public, max-age=120');
+      res.json({ ...result, configured: getAhangifyStatus().configured });
+    } catch {
+      res.status(502).json({
+        source: 'unavailable',
+        configured: getAhangifyStatus().configured,
+        tracks: [],
+        error: 'ارتباط با سرویس آهنگیفای برقرار نشد.',
+      });
+    }
+  });
+
+  app.get('/api/music/top-tracks', async (req, res) => {
+    try {
+      const week = String(req.query.week || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const result = await getTopTracks(week);
+      res.setHeader('Cache-Control', 'public, max-age=120');
+      res.json({ ...result, configured: getAhangifyStatus().configured });
+    } catch {
+      res.status(502).json({
+        source: 'unavailable',
+        configured: getAhangifyStatus().configured,
+        prevWeek: null,
+        tracks: [],
+        error: 'دریافت چارت داغ‌ترین آهنگ‌ها ناموفق بود.',
+      });
+    }
+  });
+
+  app.get('/api/music/top-artists', async (req, res) => {
+    try {
+      const week = String(req.query.week || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const result = await getTopArtists(week);
+      res.setHeader('Cache-Control', 'public, max-age=180');
+      res.json({ ...result, configured: getAhangifyStatus().configured });
+    } catch {
+      res.status(502).json({
+        source: 'unavailable',
+        configured: getAhangifyStatus().configured,
+        prevWeek: null,
+        artists: [],
+        error: 'دریافت هنرمندان برتر ناموفق بود.',
+      });
+    }
+  });
+
+  app.get('/api/music/search', async (req, res) => {
+    try {
+      const q = String(req.query.q || '').trim();
+      const result = await searchAhangifyTracks(q);
+      res.json({ ...result, configured: getAhangifyStatus().configured });
+    } catch {
+      res.status(502).json({
+        source: 'unavailable',
+        configured: getAhangifyStatus().configured,
+        tracks: [],
+        error: 'جستجو در آهنگیفای با خطا مواجه شد.',
+      });
+    }
+  });
+
+  app.get('/api/music/track/:id', async (req, res) => {
+    try {
+      const detail = await getTrackDetail(String(req.params.id || ''));
+      res.json(detail);
+    } catch {
+      res.status(502).json({ error: 'دریافت جزئیات آهنگ ناموفق بود.' });
+    }
+  });
+
+  app.get('/api/music/artist/:id', async (req, res) => {
+    try {
+      const detail = await getArtistTracks(String(req.params.id || ''));
+      res.json(detail);
+    } catch {
+      res.status(502).json({ error: 'دریافت آثار هنرمند ناموفق بود.' });
+    }
+  });
+
+  app.get('/api/music/stream/:id', async (req, res) => {
+    try {
+      const range = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+      const result = await fetchTrackStream(String(req.params.id || ''), range);
+      if (!result || !result.response.body) {
+        res.status(404).json({ error: 'فایل صوتی این قطعه در دسترس نیست.' });
+        return;
+      }
+      const { response: upstream, filename } = result;
+      const isDownload = req.query.download === '1';
+      res.status(upstream.status);
+      const rawCt = (upstream.headers.get('content-type') || '').toLowerCase();
+      const ct = !rawCt || rawCt.includes('octet-stream') ? 'audio/mpeg' : upstream.headers.get('content-type')!;
+      const cl = upstream.headers.get('content-length');
+      const cr = upstream.headers.get('content-range');
+      res.setHeader('Content-Type', ct);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      if (cl) res.setHeader('Content-Length', cl);
+      if (cr) res.setHeader('Content-Range', cr);
+      const asciiName = filename.replace(/[^\x20-\x7E]/g, '_') || 'track.mp3';
+      res.setHeader(
+        'Content-Disposition',
+        isDownload
+          ? `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(filename)}`
+          : `inline; filename="${asciiName}"`
+      );
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream);
+      const cleanup = () => {
+        if (!nodeStream.destroyed) nodeStream.destroy();
+      };
+      req.on('close', cleanup);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(502).json({ error: 'قطع ارتباط هنگام پخش فایل صوتی.' });
+        } else {
+          res.end();
+        }
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'پخش یا دانلود فایل صوتی با خطا مواجه شد.' });
+      }
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 8) Quiz Question Bank & Custom Categories API
+  // -------------------------------------------------------------------------
+  app.get('/api/quiz/bank', (_req, res) => {
+    res.json({
+      categories: quizCategories,
+      questionCount: quizQuestions.length,
+      countsByCategory: quizCategories.reduce<Record<string, number>>((acc, c) => {
+        acc[c.id] = quizQuestions.filter((q) => q.categoryId === c.id).length;
+        return acc;
+      }, {}),
+      questions: quizQuestions.slice(-120),
+    });
+  });
+
+  app.post('/api/quiz/categories', (req, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 40) : '';
+    const description =
+      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 100) : 'دسته‌بندی دلخواه کاربران';
+    const accent =
+      typeof req.body?.accent === 'string' && /^#[0-9a-fA-F]{6}$/.test(req.body.accent)
+        ? req.body.accent
+        : '#38bdf8';
+    if (!name) {
+      res.status(400).json({ error: 'نام دسته‌بندی الزامی است.' });
+      return;
+    }
+    const id = `cat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    const cat: QuizCategory = { id, name, description, accent };
+    quizCategories.push(cat);
+    res.json({ category: cat, categories: quizCategories });
+  });
+
+  app.post('/api/quiz/questions', (req, res) => {
+    const categoryId = typeof req.body?.categoryId === 'string' ? req.body.categoryId.trim() : '';
+    const question = typeof req.body?.question === 'string' ? req.body.question.trim().slice(0, 220) : '';
+    const rawOpts = Array.isArray(req.body?.options) ? req.body.options : [];
+    const options = rawOpts.map((o: unknown) => String(o || '').trim().slice(0, 80));
+    const correctIndex = Number(req.body?.correctIndex);
+    const difficulty = ['easy', 'medium', 'hard'].includes(req.body?.difficulty) ? req.body.difficulty : 'medium';
+    if (!quizCategories.some((c) => c.id === categoryId)) {
+      res.status(400).json({ error: 'دسته‌بندی انتخاب‌شده معتبر نیست.' });
+      return;
+    }
+    if (!question || options.length !== 4 || options.some((o: string) => !o)) {
+      res.status(400).json({ error: 'متن سوال و ۴ گزینه کامل الزامی است.' });
+      return;
+    }
+    if (![0, 1, 2, 3].includes(correctIndex)) {
+      res.status(400).json({ error: 'گزینه صحیح نامعتبر است.' });
+      return;
+    }
+    const item: QuizQuestion = {
+      id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      categoryId,
+      question,
+      options: [options[0], options[1], options[2], options[3]],
+      correctIndex: correctIndex as 0 | 1 | 2 | 3,
+      difficulty,
+    };
+    quizQuestions.push(item);
+    res.json({ question: item, totalQuestions: quizQuestions.length });
+  });
+
+  // -------------------------------------------------------------------------
+  // 9) Server-side Gemini Interactions API Chatbot (SSE streaming + JSON)
+  // -------------------------------------------------------------------------
+  app.post('/api/chat', async (req, res) => {
+    const wantsStream = req.headers.accept?.includes('text/event-stream') || req.body?.stream === true;
+    if (!wantsStream) {
+      try {
+        const result = await runAiChat(req.body?.messages);
+        res.json(result);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'خطا در ارتباط با دستیار هوشمند.';
+        const statusCode = message.includes('تنظیم نشده') ? 503 : 500;
+        res.status(statusCode).json({ error: message });
+      }
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeEvent = (event: string, data: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+    };
+
+    try {
+      const result = await streamAiChat(req.body?.messages, (chunk) => {
+        writeEvent('delta', { text: chunk });
+      });
+      writeEvent('done', { reply: result.reply, model: result.model });
+      res.end();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'خطا در دریافت پاسخ هوشمند.';
+      writeEvent('error', { error: message });
+      res.end();
+    }
+  });
+
+  app.post('/api/ai/chat', async (req, res) => {
+    try {
+      const result = await runAiChat(req.body?.messages);
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'خطا در ارتباط با دستیار هوشمند.';
+      const statusCode = message.includes('تنظیم نشده') ? 503 : 500;
+      res.status(statusCode).json({ error: message });
+    }
+  });
+
+  // -------------------------------------------------------------------------
   // Vite dev middleware or production static serve
   // -------------------------------------------------------------------------
   if (!isProd) {
@@ -787,6 +1113,8 @@ async function bootstrap() {
       avatarColor: AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)],
       spyRoomCode: null,
       xoRoomCode: null,
+      quizRoomCode: null,
+      datingProfile: null,
     };
     clientMap.set(ws, meta);
 
@@ -887,6 +1215,89 @@ async function bootstrap() {
           meta.spyRoomCode = code;
           broadcastSpyState(room);
           broadcastSpyRoomList();
+          break;
+        }
+
+        case 'spy:random_match': {
+          removePlayerFromSpyRoom(ws, meta);
+          if (typeof msg.name === 'string' && msg.name.trim()) {
+            meta.name = msg.name.trim().slice(0, 24);
+          }
+          const pack = (['all', 'public', 'travel', 'iran', 'work'].includes(msg.pack)
+            ? msg.pack
+            : 'all') as SpyRoomServer['pack'];
+          const durationSec = [180, 300, 480].includes(Number(msg.durationSec))
+            ? Number(msg.durationSec)
+            : 300;
+          const spyCount = Number(msg.spyCount) === 2 ? 2 : 1;
+
+          // Prefer an open lobby room with matching pack, else any open lobby room with free seats
+          const openRooms = Array.from(spyRooms.values()).filter(
+            (r) => r.phase === 'lobby' && r.players.size < 12
+          );
+          const target =
+            openRooms.find((r) => pack === 'all' || r.pack === pack) || openRooms[0] || null;
+
+          if (target) {
+            target.players.set(meta.clientId, {
+              id: meta.clientId,
+              name: meta.name,
+              avatarColor: meta.avatarColor,
+              ws,
+              isHost: false,
+              isSpy: false,
+              role: 'شهروند',
+              voiceJoined: false,
+              isMuted: false,
+              isSpeaking: false,
+              voteTarget: null,
+            });
+            meta.spyRoomCode = target.code;
+            appendSystemMessage(target, `${meta.name} از طریق بازی تصادفی به اتاق پیوست.`);
+            safeSend(ws, { type: 'spy:matched', code: target.code, isNew: false });
+            broadcastSpyState(target);
+            broadcastSpyRoomList();
+          } else {
+            let code = generateRoomCode(4);
+            while (spyRooms.has(code)) code = generateRoomCode(4);
+            const room: SpyRoomServer = {
+              code,
+              title: 'اتاق عمومی تصادفی',
+              hostId: meta.clientId,
+              phase: 'lobby',
+              spyCount,
+              durationSec,
+              pack,
+              locationId: null,
+              locationName: null,
+              startedAt: null,
+              endsAt: null,
+              players: new Map(),
+              messages: [],
+              roundNumber: 0,
+              result: null,
+              createdAt: Date.now(),
+            };
+            room.players.set(meta.clientId, {
+              id: meta.clientId,
+              name: meta.name,
+              avatarColor: meta.avatarColor,
+              ws,
+              isHost: true,
+              isSpy: false,
+              role: 'شهروند',
+              voiceJoined: false,
+              isMuted: false,
+              isSpeaking: false,
+              voteTarget: null,
+            });
+            appendSystemMessage(room, `${meta.name} اتاق عمومی ${code} را برای بازی تصادفی باز کرد.`);
+            spyRooms.set(code, room);
+            meta.spyRoomCode = code;
+            safeSend(ws, { type: 'spy:matched', code, isNew: true });
+            broadcastSpyState(room);
+            broadcastSpyRoomList();
+          }
           break;
         }
 
@@ -1258,15 +1669,526 @@ async function bootstrap() {
           safeSend(ws, { type: 'xo:left' });
           break;
         }
+
+        // -------------------------------------------------------------------
+        // Online Multiplayer Quiz Challenge
+        // -------------------------------------------------------------------
+        case 'quiz:list_rooms': {
+          safeSend(ws, { type: 'quiz:rooms', rooms: buildQuizPublicRooms() });
+          break;
+        }
+
+        case 'quiz:create': {
+          removePlayerFromQuizRoom(meta);
+          if (typeof msg.name === 'string' && msg.name.trim()) meta.name = msg.name.trim().slice(0, 24);
+          let code = generateRoomCode(4);
+          while (quizRooms.has(code)) code = generateRoomCode(4);
+          const categoryId =
+            typeof msg.categoryId === 'string' &&
+            (msg.categoryId === 'random' || quizCategories.some((c) => c.id === msg.categoryId))
+              ? msg.categoryId
+              : 'random';
+          const questionCount = [5, 10, 15].includes(Number(msg.questionCount)) ? Number(msg.questionCount) : 5;
+          const timePerQuestion = [10, 15, 20, 30].includes(Number(msg.timePerQuestion))
+            ? Number(msg.timePerQuestion)
+            : 15;
+          const title =
+            typeof msg.title === 'string' && msg.title.trim() ? msg.title.trim().slice(0, 32) : `مسابقه ${meta.name}`;
+          const qRoom: QuizRoomServer = {
+            code,
+            title,
+            hostId: meta.clientId,
+            categoryId,
+            questionCount,
+            timePerQuestion,
+            phase: 'lobby',
+            questions: [],
+            currentIndex: 0,
+            questionStartedAt: null,
+            players: new Map(),
+          };
+          qRoom.players.set(meta.clientId, {
+            id: meta.clientId,
+            name: meta.name,
+            avatarColor: meta.avatarColor,
+            ws,
+            score: 0,
+            streak: 0,
+            answeredIndex: null,
+            answeredAt: null,
+            lastCorrect: null,
+          });
+          quizRooms.set(code, qRoom);
+          meta.quizRoomCode = code;
+          broadcastQuizState(qRoom);
+          broadcastQuizRoomList();
+          break;
+        }
+
+        case 'quiz:join': {
+          const code = String(msg.code || '').trim().toUpperCase();
+          const qRoom = quizRooms.get(code);
+          if (!qRoom) {
+            safeSend(ws, { type: 'quiz:error', message: 'اتاق کوییز پیدا نشد.' });
+            return;
+          }
+          if (qRoom.players.size >= 12) {
+            safeSend(ws, { type: 'quiz:error', message: 'ظرفیت این اتاق تکمیل است.' });
+            return;
+          }
+          removePlayerFromQuizRoom(meta);
+          if (typeof msg.name === 'string' && msg.name.trim()) meta.name = msg.name.trim().slice(0, 24);
+          qRoom.players.set(meta.clientId, {
+            id: meta.clientId,
+            name: meta.name,
+            avatarColor: meta.avatarColor,
+            ws,
+            score: 0,
+            streak: 0,
+            answeredIndex: null,
+            answeredAt: null,
+            lastCorrect: null,
+          });
+          meta.quizRoomCode = code;
+          broadcastQuizState(qRoom);
+          broadcastQuizRoomList();
+          break;
+        }
+
+        case 'quiz:random_match': {
+          removePlayerFromQuizRoom(meta);
+          if (typeof msg.name === 'string' && msg.name.trim()) meta.name = msg.name.trim().slice(0, 24);
+          const categoryId =
+            typeof msg.categoryId === 'string' &&
+            (msg.categoryId === 'random' || quizCategories.some((c) => c.id === msg.categoryId))
+              ? msg.categoryId
+              : 'random';
+          const questionCount = [5, 10, 15].includes(Number(msg.questionCount)) ? Number(msg.questionCount) : 5;
+          const timePerQuestion = [10, 15, 20, 30].includes(Number(msg.timePerQuestion))
+            ? Number(msg.timePerQuestion)
+            : 15;
+          const waiting = Array.from(quizRooms.values()).find(
+            (r) => r.isRandomMatch && r.phase === 'lobby' && r.players.size < 4 && r.categoryId === categoryId
+          );
+          if (waiting) {
+            waiting.players.set(meta.clientId, {
+              id: meta.clientId,
+              name: meta.name,
+              avatarColor: meta.avatarColor,
+              ws,
+              score: 0,
+              streak: 0,
+              answeredIndex: null,
+              answeredAt: null,
+              lastCorrect: null,
+            });
+            meta.quizRoomCode = waiting.code;
+            startQuizRoom(waiting);
+            break;
+          }
+          let code = generateRoomCode(4);
+          while (quizRooms.has(code)) code = generateRoomCode(4);
+          const qRoom: QuizRoomServer = {
+            code,
+            title: 'رقابت تصادفی سریع',
+            hostId: meta.clientId,
+            categoryId,
+            questionCount,
+            timePerQuestion,
+            phase: 'lobby',
+            questions: [],
+            currentIndex: 0,
+            questionStartedAt: null,
+            players: new Map(),
+            isRandomMatch: true,
+          };
+          qRoom.players.set(meta.clientId, {
+            id: meta.clientId,
+            name: meta.name,
+            avatarColor: meta.avatarColor,
+            ws,
+            score: 0,
+            streak: 0,
+            answeredIndex: null,
+            answeredAt: null,
+            lastCorrect: null,
+          });
+          qRoom.players.set('bot-quiz', {
+            id: 'bot-quiz',
+            name: 'حریف رباتی',
+            avatarColor: '#6366f1',
+            ws: null,
+            score: 0,
+            streak: 0,
+            answeredIndex: null,
+            answeredAt: null,
+            lastCorrect: null,
+          });
+          quizRooms.set(code, qRoom);
+          meta.quizRoomCode = code;
+          startQuizRoom(qRoom);
+          break;
+        }
+
+        case 'quiz:start': {
+          if (!meta.quizRoomCode) return;
+          const qRoom = quizRooms.get(meta.quizRoomCode);
+          if (!qRoom || qRoom.hostId !== meta.clientId) return;
+          startQuizRoom(qRoom);
+          break;
+        }
+
+        case 'quiz:answer': {
+          if (!meta.quizRoomCode) return;
+          const qRoom = quizRooms.get(meta.quizRoomCode);
+          if (!qRoom || qRoom.phase !== 'question') return;
+          const p = qRoom.players.get(meta.clientId);
+          if (!p || p.answeredIndex !== null) return;
+          const idx = Number(msg.optionIndex);
+          if (![0, 1, 2, 3].includes(idx)) return;
+          applyQuizAnswer(qRoom, p, idx);
+          break;
+        }
+
+        case 'quiz:leave': {
+          removePlayerFromQuizRoom(meta);
+          safeSend(ws, { type: 'quiz:left' });
+          break;
+        }
+
+        // -------------------------------------------------------------------
+        // Dating / Friends Real-Time Presence & Chat Requests
+        // -------------------------------------------------------------------
+        case 'dating:join': {
+          const prof = msg.profile;
+          if (!prof || typeof prof !== 'object' || Number(prof.age) < 18) {
+            safeSend(ws, { type: 'dating:error', message: 'ورود فقط برای کاربران بالای ۱۸ سال مجاز است.' });
+            return;
+          }
+          meta.datingProfile = {
+            id: meta.clientId,
+            name: String(prof.name || meta.name).trim().slice(0, 28),
+            gender: prof.gender === 'female' ? 'female' : 'male',
+            age: Math.max(18, Math.min(85, Math.round(Number(prof.age)))),
+            province: String(prof.province || 'تهران').trim().slice(0, 40),
+            city: String(prof.city || 'تهران').trim().slice(0, 40),
+            education: String(prof.education || 'کارشناسی').trim().slice(0, 40),
+            job: String(prof.job || '').trim().slice(0, 50),
+            goal: ['friendship', 'marriage', 'business'].includes(prof.goal) ? prof.goal : 'friendship',
+            interests: Array.isArray(prof.interests)
+              ? prof.interests.slice(0, 8).map((x: unknown) => String(x).slice(0, 30))
+              : [],
+            bio: String(prof.bio || '').trim().slice(0, 220),
+            avatarColor: /^#[0-9a-fA-F]{6}$/.test(String(prof.avatarColor || ''))
+              ? String(prof.avatarColor)
+              : meta.avatarColor,
+            avatarEmoji: String(prof.avatarEmoji || prof.name?.[0] || 'ک').slice(0, 2),
+            status: ['online', 'searching', 'chatting'].includes(prof.status) ? prof.status : 'online',
+          };
+          datingClients.set(meta.clientId, { ws, meta });
+          safeSend(ws, { type: 'dating:self', id: meta.clientId });
+          broadcastDatingUsers();
+          break;
+        }
+
+        case 'dating:update_status': {
+          if (!meta.datingProfile) return;
+          if (['online', 'searching', 'chatting'].includes(msg.status)) {
+            meta.datingProfile.status = msg.status;
+            broadcastDatingUsers();
+          }
+          break;
+        }
+
+        case 'dating:request_chat': {
+          if (!meta.datingProfile) return;
+          const targetId = String(msg.targetId || '');
+          const target = datingClients.get(targetId);
+          if (target) {
+            safeSend(target.ws, {
+              type: 'dating:incoming_request',
+              from: meta.datingProfile,
+              timestamp: Date.now(),
+            });
+          }
+          break;
+        }
+
+        case 'dating:respond_chat': {
+          if (!meta.datingProfile) return;
+          const targetId = String(msg.targetId || '');
+          const accepted = Boolean(msg.accepted);
+          const target = datingClients.get(targetId);
+          if (target) {
+            safeSend(target.ws, {
+              type: 'dating:request_result',
+              from: meta.datingProfile,
+              accepted,
+              timestamp: Date.now(),
+            });
+          }
+          break;
+        }
+
+        case 'dating:like': {
+          if (!meta.datingProfile) return;
+          const targetId = String(msg.targetId || '');
+          const target = datingClients.get(targetId);
+          if (target) {
+            safeSend(target.ws, {
+              type: 'dating:liked_you',
+              from: meta.datingProfile,
+              timestamp: Date.now(),
+            });
+          }
+          break;
+        }
+
+        case 'dating:message': {
+          if (!meta.datingProfile) return;
+          const targetId = String(msg.targetId || '');
+          const text = String(msg.text || '').trim().slice(0, 500);
+          if (!text) return;
+          const target = datingClients.get(targetId);
+          if (target) {
+            safeSend(target.ws, {
+              type: 'dating:message',
+              fromId: meta.clientId,
+              fromName: meta.datingProfile.name,
+              text,
+              timestamp: Date.now(),
+            });
+          }
+          break;
+        }
+
+        case 'dating:leave': {
+          meta.datingProfile = null;
+          datingClients.delete(meta.clientId);
+          broadcastDatingUsers();
+          break;
+        }
       }
     });
 
     ws.on('close', () => {
       removePlayerFromSpyRoom(ws, meta);
       removePlayerFromXoRoom(meta);
+      removePlayerFromQuizRoom(meta);
+      if (meta.datingProfile) {
+        datingClients.delete(meta.clientId);
+        broadcastDatingUsers();
+      }
       clientMap.delete(ws);
     });
   });
+
+  function buildQuizPublicRooms() {
+    return Array.from(quizRooms.values())
+      .filter((r) => !r.isRandomMatch)
+      .map((r) => ({
+        code: r.code,
+        title: r.title,
+        categoryId: r.categoryId,
+        playerCount: r.players.size,
+        questionCount: r.questionCount,
+        timePerQuestion: r.timePerQuestion,
+        phase: r.phase,
+      }));
+  }
+
+  function broadcastQuizRoomList() {
+    const rooms = buildQuizPublicRooms();
+    for (const ws of clientMap.keys()) {
+      safeSend(ws, { type: 'quiz:rooms', rooms });
+    }
+  }
+
+  function sanitizeQuizRoom(room: QuizRoomServer, viewerId: string) {
+    const q = room.questions[room.currentIndex] || null;
+    const hideAnswer = room.phase === 'question';
+    const players = Array.from(room.players.values())
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        avatarColor: p.avatarColor,
+        score: p.score,
+        streak: p.streak,
+        answered: p.answeredIndex !== null,
+        lastCorrect: hideAnswer ? null : p.lastCorrect,
+        isHost: p.id === room.hostId,
+        isBot: p.ws === null,
+      }))
+      .sort((a, b) => b.score - a.score);
+    const self = room.players.get(viewerId);
+    return {
+      code: room.code,
+      title: room.title,
+      hostId: room.hostId,
+      categoryId: room.categoryId,
+      questionCount: room.questions.length || room.questionCount,
+      timePerQuestion: room.timePerQuestion,
+      phase: room.phase,
+      currentIndex: room.currentIndex,
+      questionStartedAt: room.questionStartedAt,
+      endsAt:
+        room.questionStartedAt && room.phase === 'question'
+          ? room.questionStartedAt + room.timePerQuestion * 1000
+          : null,
+      currentQuestion: q
+        ? {
+            id: q.id,
+            categoryId: q.categoryId,
+            categoryName: quizCategories.find((c) => c.id === q.categoryId)?.name || 'عمومی',
+            question: q.question,
+            options: q.options,
+            correctIndex: hideAnswer ? null : q.correctIndex,
+          }
+        : null,
+      selfAnsweredIndex: self?.answeredIndex ?? null,
+      players,
+    };
+  }
+
+  function broadcastQuizState(room: QuizRoomServer) {
+    for (const p of room.players.values()) {
+      if (p.ws) {
+        safeSend(p.ws, { type: 'quiz:state', room: sanitizeQuizRoom(room, p.id) });
+      }
+    }
+  }
+
+  function clearQuizTimer(room: QuizRoomServer) {
+    if (room.timer) {
+      clearTimeout(room.timer);
+      room.timer = undefined;
+    }
+  }
+
+  function startQuizRoom(room: QuizRoomServer) {
+    const pool =
+      room.categoryId === 'random'
+        ? [...quizQuestions]
+        : quizQuestions.filter((q) => q.categoryId === room.categoryId);
+    const source = pool.length > 0 ? pool : [...quizQuestions];
+    for (let i = source.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [source[i], source[j]] = [source[j], source[i]];
+    }
+    room.questions = source.slice(0, Math.min(room.questionCount, source.length));
+    room.currentIndex = 0;
+    for (const p of room.players.values()) {
+      p.score = 0;
+      p.streak = 0;
+      p.answeredIndex = null;
+      p.answeredAt = null;
+      p.lastCorrect = null;
+    }
+    launchQuizQuestion(room);
+    broadcastQuizRoomList();
+  }
+
+  function launchQuizQuestion(room: QuizRoomServer) {
+    clearQuizTimer(room);
+    if (room.currentIndex >= room.questions.length) {
+      room.phase = 'ended';
+      broadcastQuizState(room);
+      broadcastQuizRoomList();
+      return;
+    }
+    room.phase = 'question';
+    room.questionStartedAt = Date.now();
+    for (const p of room.players.values()) {
+      p.answeredIndex = null;
+      p.answeredAt = null;
+      p.lastCorrect = null;
+    }
+    broadcastQuizState(room);
+    for (const p of room.players.values()) {
+      if (p.ws === null) {
+        const delayMs = 2200 + Math.floor(Math.random() * Math.max(1500, (room.timePerQuestion - 4) * 1000));
+        setTimeout(() => {
+          if (room.phase === 'question' && p.answeredIndex === null) {
+            const currentQ = room.questions[room.currentIndex];
+            const isCorrect = Math.random() < 0.68;
+            const pick = isCorrect
+              ? currentQ.correctIndex
+              : (currentQ.correctIndex + 1 + Math.floor(Math.random() * 3)) % 4;
+            applyQuizAnswer(room, p, pick);
+          }
+        }, delayMs);
+      }
+    }
+    room.timer = setTimeout(() => {
+      if (room.phase === 'question') {
+        revealQuizAnswer(room);
+      }
+    }, room.timePerQuestion * 1000);
+  }
+
+  function applyQuizAnswer(room: QuizRoomServer, player: QuizPlayerServer, optionIndex: number) {
+    const q = room.questions[room.currentIndex];
+    if (!q || !room.questionStartedAt) return;
+    player.answeredIndex = optionIndex;
+    player.answeredAt = Date.now();
+    const correct = optionIndex === q.correctIndex;
+    player.lastCorrect = correct;
+    if (correct) {
+      const elapsedSec = Math.max(0, (player.answeredAt - room.questionStartedAt) / 1000);
+      const timeBonus = Math.max(0, Math.round(((room.timePerQuestion - elapsedSec) / room.timePerQuestion) * 100));
+      player.streak += 1;
+      const streakBonus = Math.min(60, (player.streak - 1) * 20);
+      player.score += 100 + timeBonus + streakBonus;
+    } else {
+      player.streak = 0;
+    }
+    const allAnswered = Array.from(room.players.values()).every((p) => p.answeredIndex !== null);
+    if (allAnswered) {
+      revealQuizAnswer(room);
+    } else {
+      broadcastQuizState(room);
+    }
+  }
+
+  function revealQuizAnswer(room: QuizRoomServer) {
+    clearQuizTimer(room);
+    room.phase = 'reveal';
+    broadcastQuizState(room);
+    room.timer = setTimeout(() => {
+      room.currentIndex += 1;
+      launchQuizQuestion(room);
+    }, 2800);
+  }
+
+  function removePlayerFromQuizRoom(meta: ClientMeta) {
+    const code = meta.quizRoomCode;
+    if (!code) return;
+    meta.quizRoomCode = null;
+    const room = quizRooms.get(code);
+    if (!room) return;
+    room.players.delete(meta.clientId);
+    const hasHuman = Array.from(room.players.values()).some((p) => p.ws !== null);
+    if (!hasHuman) {
+      clearQuizTimer(room);
+      quizRooms.delete(code);
+    } else {
+      if (room.hostId === meta.clientId) {
+        const nextHuman = Array.from(room.players.values()).find((p) => p.ws !== null);
+        if (nextHuman) room.hostId = nextHuman.id;
+      }
+      broadcastQuizState(room);
+    }
+    broadcastQuizRoomList();
+  }
+
+  function broadcastDatingUsers() {
+    const users = Array.from(datingClients.values())
+      .map((entry) => entry.meta.datingProfile)
+      .filter((p): p is NonNullable<typeof p> => p !== null);
+    for (const entry of datingClients.values()) {
+      safeSend(entry.ws, { type: 'dating:users', users });
+    }
+  }
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`EitaaOS server listening on http://localhost:${PORT}`);
