@@ -1,3 +1,4 @@
+import { getMarketsData } from './marketsService';
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import http from 'node:http';
@@ -601,17 +602,17 @@ async function bootstrap() {
     }
   });
 
-  // 3) Live Markets Proxy (CoinGecko public API + 60s TTL cache & in-flight deduplication)
-  const MARKETS_TTL_MS = 60_000;
-  let marketsCache: { expiresAt: number; payload: unknown } | null = null;
-  let marketsInFlight: Promise<unknown> | null = null;
-
-  app.get('/api/markets', async (_req, res) => {
-    if (marketsCache && marketsCache.expiresAt > Date.now()) {
-      res.setHeader('Cache-Control', 'public, max-age=30');
-      res.json(marketsCache.payload);
-      return;
+// 3) Live Markets Proxy (TGJU + Binance/Bybit/KuCoin via server/marketsService)
+  app.get('/api/markets', async (req, res) => {
+    try {
+      const forceRefresh = req.query.refresh === '1';
+      const payload = await getMarketsData(forceRefresh);
+      res.setHeader('Cache-Control', forceRefresh ? 'no-store' : 'public, max-age=30');
+      res.json(payload);
+    } catch {
+      res.status(502).json({ error: 'دریافت نرخ‌های بازار ناموفق بود.' });
     }
+  });
 
     const baseline = [
       { id: 'usd', symbol: 'USD', name: 'دلار آمریکا', category: 'forex', price: 82450, unit: 'تومان', change24h: 1.15, spark: [80900, 81150, 81600, 81400, 81900, 82200, 82450] },
