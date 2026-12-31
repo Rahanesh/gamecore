@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useCallback } from 'react';
 import {
   ArrowDownRight,
   ArrowLeftRight,
@@ -22,7 +22,7 @@ export interface MarketItem {
 }
 
 interface MarketsResponse {
-  source: string;
+  source: 'live-all' | 'live-crypto' | 'live-tgju' | 'reference' | string;
   updatedAt: number;
   items: MarketItem[];
 }
@@ -104,15 +104,15 @@ export function MarketsApp() {
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<MarketItem | null>(null);
 
-  // Converter state
   const [convAmount, setConvAmount] = useState('100');
   const [convId, setConvId] = useState('usd');
   const [convReverse, setConvReverse] = useState(false);
 
-  const loadMarkets = async () => {
+  const loadMarkets = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     try {
-      const res = await fetch(apiUrl('/api/markets'));
+      const path = forceRefresh ? '/api/markets?refresh=1' : '/api/markets';
+      const res = await fetch(apiUrl(path));
       if (!res.ok) throw new Error('err');
       const json = (await res.json()) as MarketsResponse;
       setData(json);
@@ -121,11 +121,11 @@ export function MarketsApp() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    loadMarkets();
-  }, []);
+    void loadMarkets(false);
+  }, [loadMarkets]);
 
   const filteredItems = useMemo(() => {
     const items = data?.items ?? [];
@@ -168,16 +168,27 @@ export function MarketsApp() {
     }
   }, [data]);
 
+  const sourceLabel = useMemo(() => {
+    switch (data?.source) {
+      case 'live-all':
+        return 'نرخ زنده ارز، طلا و رمزارز';
+      case 'live-crypto':
+        return 'رمزارز زنده + نرخ مرجع';
+      case 'live-tgju':
+        return 'ارز و طلا زنده + رمزارز مرجع';
+      default:
+        return 'نرخ‌های مرجع';
+    }
+  }, [data?.source]);
+
   return (
     <div className="min-h-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 p-4 sm:p-6">
       <div className="max-w-5xl mx-auto space-y-5">
-        {/* Header bar */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-xl font-bold">بازار ارز، طلا و رمزارز</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-num">
-              {data?.source === 'live-crypto' ? 'رمزارز زنده + نرخ مرجع' : 'نرخ‌های مرجع'} · آخرین بروزرسانی{' '}
-              {updatedLabel || '—'}
+              {sourceLabel} · آخرین بروزرسانی {updatedLabel || '—'}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -192,7 +203,7 @@ export function MarketsApp() {
               />
             </div>
             <button
-              onClick={loadMarkets}
+              onClick={() => void loadMarkets(true)}
               aria-label="بروزرسانی قیمت‌ها"
               className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center"
             >
@@ -201,7 +212,6 @@ export function MarketsApp() {
           </div>
         </div>
 
-        {/* Segmented filter tabs */}
         <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800">
           {FILTER_TABS.map((tab) => {
             const active = filter === tab.id;
@@ -225,7 +235,6 @@ export function MarketsApp() {
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Market list */}
           <div className="lg:col-span-8 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
             {loading && !data ? (
               <div className="p-12 text-center text-sm text-slate-500">در حال دریافت نرخ‌ها...</div>
@@ -289,7 +298,6 @@ export function MarketsApp() {
             )}
           </div>
 
-          {/* Instant Currency Converter */}
           <aside className="lg:col-span-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="font-semibold text-base">مبدل سریع ارز</h3>
@@ -348,7 +356,6 @@ export function MarketsApp() {
           </aside>
         </div>
 
-        {/* Detail sheet modal */}
         {selected && (
           <div
             className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
