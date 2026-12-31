@@ -10,53 +10,61 @@ export interface MarketItem {
 }
 
 export interface MarketsResponse {
-  source: 'live-all' | 'live-crypto' | 'live-tgju' | 'cache';
+  source: 'live-all' | 'live-crypto' | 'live-tgju' | 'reference';
   updatedAt: number;
   items: MarketItem[];
 }
 
-const CACHE_TTL_MS = 3 * 60 * 1000; // 3 دقیقه کش در سرور
-const FETCH_TIMEOUT_MS = 8000;
+const CACHE_TTL_MS = 3 * 60 * 1000;
+const ERROR_CACHE_TTL_MS = 20 * 1000;
+const FETCH_TIMEOUT_MS = 7000;
 
 let cachedResponse: MarketsResponse | null = null;
-let lastFetchAt = 0;
+let cacheExpiresAt = 0;
 let inFlight: Promise<MarketsResponse> | null = null;
 
-const TGJU_URLS: Array<{
+const TGJU_SOURCES: Array<{
   id: string;
   symbol: string;
   name: string;
   category: 'forex' | 'gold';
   url: string;
   fallback: number;
+  fallbackChange: number;
 }> = [
-  // ارزها
-  { id: 'usd', symbol: 'USD', name: 'دلار آمریکا', category: 'forex', url: 'https://www.tgju.org/profile/price_dollar_rl', fallback: 82450 },
-  { id: 'eur', symbol: 'EUR', name: 'یورو اروپا', category: 'forex', url: 'https://www.tgju.org/profile/price_eur', fallback: 89200 },
-  { id: 'try', symbol: 'TRY', name: 'لیر ترکیه', category: 'forex', url: 'https://www.tgju.org/profile/price_try', fallback: 2300 },
-  { id: 'iqd', symbol: 'IQD', name: 'دینار عراق', category: 'forex', url: 'https://www.tgju.org/profile/price_iqd', fallback: 63 },
-  { id: 'rub', symbol: 'RUB', name: 'روبل روسیه', category: 'forex', url: 'https://www.tgju.org/profile/price_rub', fallback: 850 },
-  { id: 'afn', symbol: 'AFN', name: 'افغانی', category: 'forex', url: 'https://www.tgju.org/profile/price_afn', fallback: 1120 },
+  { id: 'usd', symbol: 'USD', name: 'دلار آمریکا', category: 'forex', url: 'https://www.tgju.org/profile/price_dollar_rl', fallback: 82450, fallbackChange: 1.15 },
+  { id: 'eur', symbol: 'EUR', name: 'یورو اروپا', category: 'forex', url: 'https://www.tgju.org/profile/price_eur', fallback: 89300, fallbackChange: 0.84 },
+  { id: 'aed', symbol: 'AED', name: 'درهم امارات', category: 'forex', url: 'https://www.tgju.org/profile/price_aed', fallback: 22480, fallbackChange: 1.05 },
+  { id: 'gbp', symbol: 'GBP', name: 'پوند انگلیس', category: 'forex', url: 'https://www.tgju.org/profile/price_gbp', fallback: 104600, fallbackChange: -0.32 },
+  { id: 'try', symbol: 'TRY', name: 'لیر ترکیه', category: 'forex', url: 'https://www.tgju.org/profile/price_try', fallback: 2300, fallbackChange: 0 },
+  { id: 'iqd', symbol: 'IQD', name: 'دینار عراق', category: 'forex', url: 'https://www.tgju.org/profile/price_iqd', fallback: 63, fallbackChange: 0 },
+  { id: 'rub', symbol: 'RUB', name: 'روبل روسیه', category: 'forex', url: 'https://www.tgju.org/profile/price_rub', fallback: 850, fallbackChange: 0 },
+  { id: 'afn', symbol: 'AFN', name: 'افغانی', category: 'forex', url: 'https://www.tgju.org/profile/price_afn', fallback: 1120, fallbackChange: 0 },
 
-  // طلا و سکه
-  { id: 'geram18', symbol: 'GOLD18', name: 'طلای ۱۸ عیار', category: 'gold', url: 'https://www.tgju.org/profile/geram18', fallback: 6450000 },
-  { id: 'geram24', symbol: 'GOLD24', name: 'طلای ۲۴ عیار', category: 'gold', url: 'https://www.tgju.org/profile/geram24', fallback: 8600000 },
-  { id: 'mesghal', symbol: 'MESGHAL', name: 'مثقال طلا', category: 'gold', url: 'https://www.tgju.org/profile/mesghal', fallback: 27900000 },
-  { id: 'sekee', symbol: 'SEKE-E', name: 'سکه امامی', category: 'gold', url: 'https://www.tgju.org/profile/sekee', fallback: 74500000 },
-  { id: 'sekeb', symbol: 'SEKE-B', name: 'سکه بهار آزادی', category: 'gold', url: 'https://www.tgju.org/profile/sekeb', fallback: 71000000 },
-  { id: 'rob', symbol: 'ROB', name: 'ربع سکه', category: 'gold', url: 'https://www.tgju.org/profile/rob', fallback: 22500000 },
-  { id: 'gerami', symbol: 'GERAMI', name: 'سکه گرمی', category: 'gold', url: 'https://www.tgju.org/profile/gerami', fallback: 11500000 },
+  { id: 'gold18', symbol: 'G18', name: 'طلای ۱۸ عیار', category: 'gold', url: 'https://www.tgju.org/profile/geram18', fallback: 5480000, fallbackChange: 1.92 },
+  { id: 'gold24', symbol: 'G24', name: 'طلای ۲۴ عیار', category: 'gold', url: 'https://www.tgju.org/profile/geram24', fallback: 7300000, fallbackChange: 0 },
+  { id: 'mesghal', symbol: 'MESGHAL', name: 'مثقال طلا', category: 'gold', url: 'https://www.tgju.org/profile/mesghal', fallback: 23740000, fallbackChange: 0 },
+  { id: 'emami', symbol: 'COIN', name: 'سکه امامی', category: 'gold', url: 'https://www.tgju.org/profile/sekee', fallback: 59850000, fallbackChange: 1.48 },
+  { id: 'sekeb', symbol: 'SEKE-B', name: 'سکه بهار آزادی', category: 'gold', url: 'https://www.tgju.org/profile/sekeb', fallback: 56900000, fallbackChange: 0 },
+  { id: 'rob', symbol: 'ROB', name: 'ربع سکه', category: 'gold', url: 'https://www.tgju.org/profile/rob', fallback: 18500000, fallbackChange: 0 },
+  { id: 'gerami', symbol: 'GERAMI', name: 'سکه گرمی', category: 'gold', url: 'https://www.tgju.org/profile/gerami', fallback: 9400000, fallbackChange: 0 },
 ];
 
-const CRYPTO_LIST: Array<{ id: string; symbol: string; name: string; fallbackUsd: number }> = [
-  { id: 'btc', symbol: 'BTC', name: 'بیت‌کوین', fallbackUsd: 95000 },
-  { id: 'eth', symbol: 'ETH', name: 'اتریوم', fallbackUsd: 3300 },
-  { id: 'sol', symbol: 'SOL', name: 'سولانا', fallbackUsd: 195 },
-  { id: 'ton', symbol: 'TON', name: 'تون‌کوین', fallbackUsd: 5.2 },
-  { id: 'trx', symbol: 'TRX', name: 'ترون', fallbackUsd: 0.24 },
-  { id: 'doge', symbol: 'DOGE', name: 'دوج‌کوین', fallbackUsd: 0.32 },
-  { id: 'xrp', symbol: 'XRP', name: 'ریپل', fallbackUsd: 2.4 },
-  { id: 'bnb', symbol: 'BNB', name: 'بایننس‌کوین', fallbackUsd: 680 },
+const CRYPTO_SOURCES: Array<{
+  id: string;
+  symbol: string;
+  name: string;
+  fallbackUsd: number;
+  fallbackChange: number;
+}> = [
+  { id: 'btc', symbol: 'BTC', name: 'بیت‌کوین', fallbackUsd: 96420, fallbackChange: 2.34 },
+  { id: 'eth', symbol: 'ETH', name: 'اتریوم', fallbackUsd: 3418, fallbackChange: 1.74 },
+  { id: 'sol', symbol: 'SOL', name: 'سولانا', fallbackUsd: 196.4, fallbackChange: -1.18 },
+  { id: 'ton', symbol: 'TON', name: 'تون‌کوین', fallbackUsd: 5.74, fallbackChange: 3.12 },
+  { id: 'trx', symbol: 'TRX', name: 'ترون', fallbackUsd: 0.24, fallbackChange: 0 },
+  { id: 'doge', symbol: 'DOGE', name: 'دوج‌کوین', fallbackUsd: 0.32, fallbackChange: 0 },
+  { id: 'xrp', symbol: 'XRP', name: 'ریپل', fallbackUsd: 2.4, fallbackChange: 0 },
+  { id: 'bnb', symbol: 'BNB', name: 'بایننس‌کوین', fallbackUsd: 680, fallbackChange: 0 },
 ];
 
 async function fetchWithTimeout(url: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<Response> {
@@ -75,15 +83,19 @@ async function fetchWithTimeout(url: string, timeoutMs = FETCH_TIMEOUT_MS): Prom
   }
 }
 
-function buildSpark(basePrice: number, change24h: number): number[] {
-  const points = 12;
+function buildSpark(basePrice: number, change24h: number, prevSpark?: number[]): number[] {
+  if (prevSpark && prevSpark.length >= 2) {
+    const next = [...prevSpark.slice(1), basePrice];
+    return next;
+  }
+  const points = 7;
   const start = basePrice / (1 + change24h / 100);
   const arr: number[] = [];
   for (let i = 0; i < points; i++) {
     const t = i / (points - 1);
-    const wave = Math.sin(t * Math.PI * 2.4) * (basePrice * 0.004);
+    const wave = Math.sin(t * Math.PI * 2) * (basePrice * 0.004);
     const val = start + (basePrice - start) * t + (i === points - 1 ? 0 : wave);
-    arr.push(Number(val.toFixed(basePrice < 10 ? 4 : 0)));
+    arr.push(Number(val.toFixed(basePrice < 10 ? 3 : 0)));
   }
   return arr;
 }
@@ -100,10 +112,14 @@ function parseTgjuToman(html: string): number | null {
 
 async function fetchTgjuItems(): Promise<{ items: MarketItem[]; liveCount: number }> {
   let liveCount = 0;
-  const results = await Promise.all(
-    TGJU_URLS.map(async (entry) => {
-      let price = entry.fallback;
+  const prevMap = new Map((cachedResponse?.items ?? []).map((i) => [i.id, i]));
+
+  const items = await Promise.all(
+    TGJU_SOURCES.map(async (entry) => {
+      const prev = prevMap.get(entry.id);
+      let price = prev?.price ?? entry.fallback;
       let isLive = false;
+
       try {
         const res = await fetchWithTimeout(entry.url);
         if (res.ok) {
@@ -115,13 +131,15 @@ async function fetchTgjuItems(): Promise<{ items: MarketItem[]; liveCount: numbe
           }
         }
       } catch {
-        // در صورت خطا از مقدار قبلی/مرجع استفاده می‌شود
+        // fallback to previous/reference
       }
+
       if (isLive) liveCount += 1;
 
-      const prevPrice = cachedResponse?.items.find((i) => i.id === entry.id)?.price;
       const change24h =
-        prevPrice && prevPrice > 0 ? Number((((price - prevPrice) / prevPrice) * 100).toFixed(2)) : 0;
+        prev && prev.price > 0 && isLive
+          ? Number((((price - prev.price) / prev.price) * 100).toFixed(2))
+          : (prev?.change24h ?? entry.fallbackChange);
 
       return {
         id: entry.id,
@@ -131,26 +149,28 @@ async function fetchTgjuItems(): Promise<{ items: MarketItem[]; liveCount: numbe
         price,
         unit: 'تومان' as const,
         change24h,
-        spark: buildSpark(price, change24h),
+        spark: buildSpark(price, change24h, prev?.spark),
       };
     })
   );
-  return { items: results, liveCount };
+
+  return { items, liveCount };
 }
 
-async function fetchCryptoPriceUsd(symbol: string): Promise<{ usd: number; change24h: number } | null> {
+async function fetchCryptoPair(symbol: string): Promise<{ usd: number; change24h: number } | null> {
   // 1) Binance
   try {
     const res = await fetchWithTimeout(`https://api.binance.com/api/v3/ticker/24hr?symbol=${symbol}USDT`);
     if (res.ok) {
       const json = (await res.json()) as { lastPrice?: string; priceChangePercent?: string };
       const usd = Number(json.lastPrice);
-      const change = Number(json.priceChangePercent) || 0;
-      if (usd > 0) return { usd, change24h: Number(change.toFixed(2)) };
+      if (usd > 0) {
+        return { usd, change24h: Number((Number(json.priceChangePercent) || 0).toFixed(2)) };
+      }
     }
   } catch {}
 
-  // 2) Bybit Fallback
+  // 2) Bybit
   try {
     const res = await fetchWithTimeout(
       `https://api.bybit.com/v5/market/tickers?category=spot&symbol=${symbol}USDT`
@@ -161,8 +181,9 @@ async function fetchCryptoPriceUsd(symbol: string): Promise<{ usd: number; chang
       };
       const row = json.result?.list?.[0];
       const usd = Number(row?.lastPrice);
-      const change = (Number(row?.price24hPcnt) || 0) * 100;
-      if (usd > 0) return { usd, change24h: Number(change.toFixed(2)) };
+      if (usd > 0) {
+        return { usd, change24h: Number(((Number(row?.price24hPcnt) || 0) * 100).toFixed(2)) };
+      }
     }
   } catch {}
 
@@ -171,10 +192,10 @@ async function fetchCryptoPriceUsd(symbol: string): Promise<{ usd: number; chang
 
 async function fetchCryptoItems(): Promise<{ items: MarketItem[]; liveCount: number }> {
   let liveCount = 0;
+  const prevMap = new Map((cachedResponse?.items ?? []).map((i) => [i.id, i]));
 
-  // 3) KuCoin fallback یکجا (برای زمانی که Binance و Bybit در دسترس نباشند)
   let kucoinMap: Map<string, { usd: number; change24h: number }> | null = null;
-  const loadKucoin = async () => {
+  const getKucoinMap = async () => {
     if (kucoinMap) return kucoinMap;
     kucoinMap = new Map();
     try {
@@ -183,12 +204,15 @@ async function fetchCryptoItems(): Promise<{ items: MarketItem[]; liveCount: num
         const json = (await res.json()) as {
           data?: { ticker?: Array<{ symbol?: string; last?: string; changeRate?: string }> };
         };
-        for (const t of json.data?.ticker ?? []) {
-          if (t.symbol && t.last) {
-            kucoinMap.set(t.symbol, {
-              usd: Number(t.last) || 0,
-              change24h: Number(((Number(t.changeRate) || 0) * 100).toFixed(2)),
-            });
+        for (const row of json.data?.ticker ?? []) {
+          if (row.symbol && row.last) {
+            const usd = Number(row.last);
+            if (usd > 0) {
+              kucoinMap.set(row.symbol, {
+                usd,
+                change24h: Number(((Number(row.changeRate) || 0) * 100).toFixed(2)),
+              });
+            }
           }
         }
       }
@@ -197,17 +221,17 @@ async function fetchCryptoItems(): Promise<{ items: MarketItem[]; liveCount: num
   };
 
   const items = await Promise.all(
-    CRYPTO_LIST.map(async (coin) => {
-      let result = await fetchCryptoPriceUsd(coin.symbol);
-      if (!result) {
-        const map = await loadKucoin();
-        const k = map.get(`${coin.symbol}-USDT`);
-        if (k && k.usd > 0) result = k;
+    CRYPTO_SOURCES.map(async (coin) => {
+      const prev = prevMap.get(coin.id);
+      let live = await fetchCryptoPair(coin.symbol);
+      if (!live) {
+        const map = await getKucoinMap();
+        live = map.get(`${coin.symbol}-USDT`) ?? null;
       }
 
-      const price = result?.usd ?? coin.fallbackUsd;
-      const change24h = result?.change24h ?? 0;
-      if (result) liveCount += 1;
+      const price = live ? Number(live.usd.toFixed(live.usd < 10 ? 3 : 0)) : (prev?.price ?? coin.fallbackUsd);
+      const change24h = live ? live.change24h : (prev?.change24h ?? coin.fallbackChange);
+      if (live) liveCount += 1;
 
       return {
         id: coin.id,
@@ -217,7 +241,7 @@ async function fetchCryptoItems(): Promise<{ items: MarketItem[]; liveCount: num
         price,
         unit: 'دلار' as const,
         change24h,
-        spark: buildSpark(price, change24h),
+        spark: buildSpark(price, change24h, prev?.spark),
       };
     })
   );
@@ -226,7 +250,7 @@ async function fetchCryptoItems(): Promise<{ items: MarketItem[]; liveCount: num
 }
 
 export async function getMarketsData(forceRefresh = false): Promise<MarketsResponse> {
-  if (!forceRefresh && cachedResponse && Date.now() - lastFetchAt < CACHE_TTL_MS) {
+  if (!forceRefresh && cachedResponse && cacheExpiresAt > Date.now()) {
     return cachedResponse;
   }
   if (inFlight) return inFlight;
@@ -234,7 +258,7 @@ export async function getMarketsData(forceRefresh = false): Promise<MarketsRespo
   inFlight = (async () => {
     try {
       const [tgju, crypto] = await Promise.all([fetchTgjuItems(), fetchCryptoItems()]);
-      let source: MarketsResponse['source'] = 'cache';
+      let source: MarketsResponse['source'] = 'reference';
       if (tgju.liveCount > 0 && crypto.liveCount > 0) source = 'live-all';
       else if (crypto.liveCount > 0) source = 'live-crypto';
       else if (tgju.liveCount > 0) source = 'live-tgju';
@@ -246,7 +270,7 @@ export async function getMarketsData(forceRefresh = false): Promise<MarketsRespo
       };
 
       cachedResponse = payload;
-      lastFetchAt = Date.now();
+      cacheExpiresAt = Date.now() + (source === 'reference' ? ERROR_CACHE_TTL_MS : CACHE_TTL_MS);
       return payload;
     } finally {
       inFlight = null;
